@@ -265,13 +265,25 @@ namespace holo::cuda
 
         const uint64_t t0 = pipeline_now_ns();
 
+        // FIX (Finding 1, step 2/N -- 2026-09-06 hardening): removed the
+        // cudaStreamSynchronize(compute_stream_) that used to sit here.
+        // compute_hodge_decomposition() (hodge_kernel.cu) already
+        // synchronizes this exact same stream internally -- twice, in
+        // fact, once for the cusolverDnSsyevd info readback and once for
+        // the harmonic-eigenvalue readback -- before it returns. This
+        // call was therefore a pure no-op duplicate: by the time control
+        // returns here, compute_stream_ is already guaranteed idle. It
+        // was not protecting anything; it was just adding one more
+        // redundant host stall on top of ones already paid for inside
+        // the callee. Timing below (t1 - t0) is unaffected in accuracy
+        // by removing it, since the callee's own internal syncs already
+        // guarantee the work is done by the time we reach t1.
         compute_hodge_decomposition(
             hodge_ws_,
             handles_.cublas(),
             handles_.cusparse(),
             compute_stream_);
 
-        CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
         const uint64_t t1 = pipeline_now_ns();
 
         metrics_.total_decomp_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
@@ -456,8 +468,16 @@ namespace holo::cuda
         if (hodge_ws_.n_edges > 0)
         {
             zero_edge_streak_current_.store(0U, std::memory_order_relaxed);
+            // FIX (Finding 1, step 2/N): removed the
+            // cudaStreamSynchronize(compute_stream_) that used to sit
+            // here. extract_arbitrage_signal() (hodge_kernel.cu) already
+            // synchronizes this exact same stream internally, after its
+            // own cudaMemcpyAsync of h_count -- by the time it returns,
+            // compute_stream_ is already idle and sig's host-side fields
+            // (yang_mills_action, n_active_loops, n_edges, signal_ts_ns)
+            // are already fully valid to read. This call was a pure
+            // no-op duplicate, not a correctness requirement.
             ArbitrageSignal sig = extract_arbitrage_signal(hodge_ws_, compute_stream_);
-            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
             record_signal(sig);
             build_cluster_window_and_fit();
         }
