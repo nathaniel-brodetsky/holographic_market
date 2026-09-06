@@ -141,6 +141,8 @@ namespace holo::cuda
         if (gen == last_lob_generation_)
             return true;   // nothing new -- not a failure, just a no-op
 
+        const uint64_t t0 = pipeline_now_ns();
+
         ev_transfer_start_.record(transfer_stream_);
         const bool pushed = gpu_mirror_->async_push(gen);
         ev_transfer_done_.record(transfer_stream_);
@@ -152,15 +154,38 @@ namespace holo::cuda
             return false;
         }
 
+        // FIX (Finding 1, step 1/N -- 2026-09-06 hardening): removed the
+        // host-blocking cudaStreamSynchronize(transfer_stream_) that used
+        // to sit here. It was NOT protecting correctness: compute_stream_
+        // already waits on ev_transfer_done_ ON THE DEVICE via
+        // cudaStreamWaitEvent below, which guarantees no compute_stream_
+        // kernel launches before the async H2D copies have landed. The
+        // host does not also need to block waiting for that -- doing so
+        // stalled the host thread for the full transfer duration on every
+        // single tick, fully serializing what four separate streams
+        // (transfer_/compute_/signal_/cluster_) were specifically built
+        // to let overlap. This was one of the largest sources of the
+        // "async multi-stream pipeline that is actually fully serialized"
+        // problem identified in the architecture audit.
+        //
+        // NOTE -- real tradeoff, not a free win: total_transfer_ns below
+        // now measures host-side enqueue latency (time to run the
+        // seqlock-guarded staging copy + issue 4 cudaMemcpyAsync calls),
+        // NOT actual PCIe transfer completion time, because the host no
+        // longer waits for completion and so cannot observe it
+        // synchronously here. If true device-side transfer duration is
+        // needed later, record it via cudaEventElapsedTime(ev_transfer_start_,
+        // ev_transfer_done_, ...) polled on a LATER tick once
+        // cudaEventQuery(ev_transfer_done_) confirms it has actually
+        // completed -- note both events must be created WITHOUT
+        // cudaEventDisableTiming for that to work, which is not the case
+        // for ev_transfer_start_ today (see the CudaPipeline constructor).
         CUDA_CHECK(cudaStreamWaitEvent(
             compute_stream_, ev_transfer_done_.get(), 0));
 
         last_lob_generation_ = gen;
 
-        const uint64_t t0 = pipeline_now_ns();
-        CUDA_CHECK(cudaStreamSynchronize(transfer_stream_));
         const uint64_t t1 = pipeline_now_ns();
-
         metrics_.total_transfer_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
         metrics_.n_transfers.fetch_add(1U, std::memory_order_relaxed);
         return true;
