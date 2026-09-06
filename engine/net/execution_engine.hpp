@@ -62,6 +62,7 @@
 //     applied, so long-running engines don't leak `index_` entries.
 //
 #include "oms_core.hpp"
+#include "order_wal.hpp"
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -227,8 +228,10 @@ public:
     };
 
     ExecutionEngine(asio::any_io_executor exec, OMSCore& oms, IOrderGateway& gateway,
-                     std::size_t max_open_orders = 40)
-        : exec_(exec), oms_(oms), gateway_(gateway), max_open_orders_(max_open_orders) {
+                     std::size_t max_open_orders = 40,
+                     std::string wal_path = "order_intent_wal.log")
+        : exec_(exec), oms_(oms), gateway_(gateway), max_open_orders_(max_open_orders),
+          wal_(std::move(wal_path)) {
         oms_.set_update_callback([this](const OrderRecord& rec) { dispatch_update(rec); });
     }
 
@@ -372,6 +375,20 @@ public:
 
         oms_.register_new_order(id1, leg1.symbol, leg1.side, leg1.price, leg1.qty);
         oms_.register_new_order(id2, leg2.symbol, leg2.side, leg2.price, leg2.qty);
+
+        // FIX (Finding 4, second half): durably record both order intents
+        // BEFORE either network send below. If this throws (disk full,
+        // fsync failure, etc.), we deliberately let the exception
+        // propagate and do NOT send either order -- an order whose
+        // intent was never durably recorded is exactly the gap this
+        // exists to close; sending it anyway on a WAL failure would
+        // defeat the entire point. InflightGuard above already ensures
+        // pair_key/inflight_symbols_ get cleaned up if this throws.
+        const int64_t wal_ts = now_ns();
+        wal_.append(id1, leg1.symbol, leg1.side == Side::Buy ? "BUY" : "SELL",
+                    leg1.price, leg1.qty, wal_ts);
+        wal_.append(id2, leg2.symbol, leg2.side == Side::Buy ? "BUY" : "SELL",
+                    leg2.price, leg2.qty, wal_ts);
 
         auto chan1 = get_or_create_waiter(fnv1a64(id1));
         auto chan2 = get_or_create_waiter(fnv1a64(id2));
@@ -830,6 +847,18 @@ private:
 
     static constexpr int kMaxConsecutiveRejects = 5;
     std::size_t max_open_orders_;
+
+    // FIX (Finding 4, second half -- 2026-09 audit hardening): durable
+    // write-ahead log of order intents, appended to (with fsync) in
+    // on_signal() before each leg's gateway_.send_limit_post_only() call.
+    // See order_wal.hpp's file-level comment for the full rationale and
+    // the explicit latency tradeoff this represents. Declared here (right
+    // after max_open_orders_) to match the constructor's initializer-list
+    // order -- members initialize in declaration order regardless of
+    // initializer-list order, and mismatching the two triggers -Wreorder
+    // (enabled via -Wall in this project's CMakeLists.txt).
+    OrderIntentWal wal_;
+
     std::atomic<bool> halted_{false};
     std::atomic<int> consecutive_rejects_{0};
     std::atomic<double> pnl_high_water_mark_{0.0};
