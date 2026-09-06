@@ -24,6 +24,67 @@ namespace holo::cuda
         return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
     }
 
+    // FIX (Finding 1, step 4/N -- 2026-09-06 hardening): record_signal()'s
+    // async completion callback. Runs on an internal CUDA driver thread,
+    // enqueued via cudaLaunchHostFunc(signal_stream_, ...) once the
+    // preceding cudaMemcpyAsync calls for this slot have actually landed.
+    //
+    // HARD CONSTRAINTS (per CUDA's documented cudaLaunchHostFunc contract):
+    //   - MUST NOT call any CUDA API (no cudaMemcpy, no kernel launch,
+    //     nothing) -- doing so is undefined behavior.
+    //   - MUST be fast: signal_stream_ will not execute any
+    //     later-enqueued operation until this function returns, so a slow
+    //     callback body directly stalls the GPU pipeline, not just this
+    //     one signal.
+    //   - MUST NOT throw (declared noexcept; a driver callback thread is
+    //     not a context where C++ exceptions can propagate usefully).
+    //
+    // Safety of reading ctx->self's private members without a lock: see
+    // PendingSignalPublish's comment in cuda_pipeline.cuh for why exactly
+    // 2 reused contexts (matching the 2 buffer slots) are sufficient --
+    // CUDA's same-stream FIFO ordering guarantees this callback has
+    // exclusive, race-free access to h_curl_out_[ctx->slot] for as long
+    // as it's running, because the NEXT write to that same slot cannot
+    // even begin executing on the GPU until this function returns.
+    void CUDART_CB publish_signal_callback(void *user_data) noexcept
+    {
+        auto *ctx = static_cast<PendingSignalPublish *>(user_data);
+        CudaPipeline *self = ctx->self;
+
+        float max_curl = 0.0F;
+        float mean_curl = 0.0F;
+        const float *curl = self->h_curl_out_[ctx->slot];
+        for (int e = 0; e < ctx->n_edges; ++e)
+        {
+            if (curl[e] > max_curl) max_curl = curl[e];
+            mean_curl += curl[e];
+        }
+        mean_curl /= static_cast<float>(ctx->n_edges);
+
+        ctx->rec.max_curl  = max_curl;
+        ctx->rec.mean_curl = mean_curl;
+
+        self->signal_history_[ctx->idx] = ctx->rec;
+
+        // Same release ordering as the pre-callback code used to have --
+        // an acquire-loading reader (last_signal(), build_cluster_window_
+        // and_fit(), or a cross-thread caller like main_live.cpp's
+        // drain-loop) is still guaranteed by release-acquire happens-
+        // before to see this fully completed write, not a stale slot.
+        self->signal_write_idx_.fetch_add(1U, std::memory_order_release);
+        self->published_topo_slot_.store(ctx->slot, std::memory_order_release);
+
+        self->metrics_.n_arbitrage_signals.fetch_add(1U, std::memory_order_relaxed);
+        self->metrics_.last_ym_action.store(ctx->rec.yang_mills_action, std::memory_order_relaxed);
+        self->metrics_.last_harmonic_dims.store(ctx->rec.n_harmonic_dims, std::memory_order_relaxed);
+
+        // Must be the LAST action in this callback: releases
+        // pending_publish_[ctx->slot] for reuse by record_signal(). Paired
+        // with the acquire load in record_signal() before it overwrites
+        // this same ctx two ticks later.
+        self->callback_pending_[ctx->slot].store(false, std::memory_order_release);
+    }
+
     CudaPipeline::CudaPipeline(
         LobSoA &lob_soa,
         MemoryArena &arena,
@@ -305,14 +366,12 @@ namespace holo::cuda
         if (sig.n_edges <= 0)
             return;
 
-        // FIX (Finding 1, step 3/N): write into write_slot_, the buffer
-        // NOT currently exposed by last_topology() (which reads
-        // published_topo_slot_, only advanced to this slot once we're
-        // fully done below). write_slot_ is pipeline-thread-only state --
-        // record_signal() only ever runs on the pipeline thread -- so no
-        // synchronization is needed to read/toggle it, only the
-        // eventually-cross-thread-visible published_topo_slot_ needs
-        // atomics.
+        // FIX (Finding 1, step 3/N carried forward): write into
+        // write_slot_, the buffer NOT currently exposed by
+        // last_topology() (which reads published_topo_slot_, only
+        // advanced to this slot by the callback below once it's fully
+        // done). write_slot_ is pipeline-thread-only state -- no
+        // synchronization needed to read/toggle it.
         const int slot = write_slot_;
 
         copy_signal_to_host(
@@ -334,73 +393,76 @@ namespace holo::cuda
             cudaMemcpyDeviceToHost, signal_stream_.get()
         ));
 
-        // NOTE: this sync is UNCHANGED from before -- still fully
-        // synchronous. The double buffer introduced in this step is
-        // deliberately not yet paired with an async completion path;
-        // it exists so a future step can flip copy_signal_to_host() /
-        // the two cudaMemcpyAsync calls above onto a cudaLaunchHostFunc
-        // callback without a torn-read window, but that callback
-        // conversion is its own separate, riskier step (step 4/N) and is
-        // not done here. This step alone changes nothing observable --
-        // it only prepares the buffer layout and publish protocol.
-        CUDA_CHECK(cudaStreamSynchronize(signal_stream_));
-
-        float max_curl = 0.0F;
-        float mean_curl = 0.0F;
-        for (int e = 0; e < sig.n_edges; ++e)
-        {
-            if (h_curl_out_[slot][e] > max_curl)
-                max_curl = h_curl_out_[slot][e];
-            mean_curl += h_curl_out_[slot][e];
-        }
-        mean_curl /= static_cast<float>(sig.n_edges);
-
-        // BUG FIX: this used to fetch_add (and thereby PUBLISH, via
-        // acq_rel, to any acquire-loading reader) the new index BEFORE
-        // run_floer_pass() -- real GPU work, not free -- and the actual
-        // write into signal_history_[idx] had even happened. A reader
-        // racing in during that window would see the new index but read
-        // stale data (whatever was in that ring slot k_signal_history_len
-        // ticks ago) -- likely THE explanation for the multi-second
-        // poll_wake_to_signal_noticed spikes this was written to chase
-        // down. Fix: compute idx via a relaxed load (safe -- this
-        // function only ever runs on the single pipeline thread, so
-        // there's no other writer to race against for signal_write_idx_
-        // itself), do ALL the payload work, write signal_history_[idx],
-        // and only THEN publish via fetch_add(..., release) -- so an
-        // acquire-loading reader is guaranteed by release-acquire
-        // happens-before to see the completed write, not a stale slot.
+        // FIX (Finding 1, step 4/N -- 2026-09-06 hardening): this used to
+        // be a blocking cudaStreamSynchronize(signal_stream_) right here,
+        // followed by the max/mean-curl reduction and the
+        // signal_history_/signal_write_idx_/published_topo_slot_ publish,
+        // all inline on the pipeline thread. That fully serialized the
+        // pipeline thread behind every single D2H copy, on every tick
+        // with an active signal -- one of the largest remaining
+        // contributors to the "async multi-stream pipeline that is
+        // actually fully serialized" problem identified in the
+        // architecture audit.
+        //
+        // run_floer_pass() below is UNCHANGED and still runs synchronously
+        // here, on the pipeline thread -- it makes real CUDA kernel
+        // launches (on compute_stream_) and its own internal blocking
+        // readback, which a cudaLaunchHostFunc callback is forbidden from
+        // doing. It operates on hodge_ws_'s device buffers directly, not
+        // on the h_curl_out_ staging buffer above, so it does not need to
+        // wait for signal_stream_'s copies to complete -- it already
+        // overlaps with them for free, since they're different streams.
+        //
+        // Everything that DOES depend on the D2H copies above (the
+        // max/mean-curl reduction over h_curl_out_[slot], and publishing
+        // the completed SignalRecord) is now done in
+        // publish_signal_callback(), enqueued via cudaLaunchHostFunc
+        // immediately after the copies -- non-blocking from this
+        // thread's perspective. See PendingSignalPublish's comment
+        // (cuda_pipeline.cuh) for why reusing pending_publish_[slot] here
+        // (rather than a per-tick heap allocation) is safe.
         const uint64_t idx =
             signal_write_idx_.load(std::memory_order_relaxed) % k_signal_history_len;
 
-        SignalRecord new_rec{
+        // FIX (Finding 1, step 4/N): guard against reusing
+        // pending_publish_[slot] while its previous callback might still
+        // be running -- see callback_pending_'s comment (cuda_pipeline.cuh)
+        // for why this is a real (if rare) race, distinct from the safe-
+        // by-construction GPU-buffer reuse. In steady state this branch
+        // is never taken (a few floats/ints copy + a trivial callback
+        // body complete in low single-digit microseconds, far faster
+        // than the interval between ticks) -- draining here is a
+        // correctness fallback for genuine backpressure, not the normal
+        // path.
+        if (callback_pending_[slot].load(std::memory_order_acquire)) [[unlikely]]
+        {
+            CUDA_CHECK(cudaStreamSynchronize(signal_stream_));
+        }
+
+        PendingSignalPublish &ctx = pending_publish_[slot];
+        ctx.self    = this;
+        ctx.slot    = slot;
+        ctx.idx     = idx;
+        ctx.n_edges = sig.n_edges;
+        ctx.rec = SignalRecord{
             .timestamp_ns = sig.signal_ts_ns,
             .yang_mills_action = sig.yang_mills_action,
             .n_active_loops = sig.n_active_loops,
             .n_harmonic_dims = hodge_ws_.n_harmonic_dims,
-            .max_curl = max_curl,
-            .mean_curl = mean_curl,
+            .max_curl = 0.0F,   // filled in by publish_signal_callback()
+            .mean_curl = 0.0F,  // filled in by publish_signal_callback()
             .n_edges = sig.n_edges
         };
-        run_floer_pass(new_rec);
-        signal_history_[idx] = new_rec;
-        signal_write_idx_.fetch_add(1U, std::memory_order_release);
+        run_floer_pass(ctx.rec);   // real GPU work -- must stay on this thread
 
-        // FIX (Finding 1, step 3/N): publish this slot as the one
-        // last_topology() should read, using the same release ordering
-        // as signal_write_idx_ above -- this pairs with the acquire load
-        // in last_topology() (cuda_pipeline.cuh). Only flip write_slot_
-        // to the OTHER buffer after this publish, so the buffer we just
-        // finished writing stays stable and readable by other threads
-        // for as long as it remains the published one (i.e. until the
-        // NEXT record_signal() call publishes its successor).
-        published_topo_slot_.store(slot, std::memory_order_release);
+        // Set BEFORE enqueueing -- this thread is the only writer of
+        // callback_pending_[slot]=true, so there's no race on the store
+        // itself; it just needs to be visible (release) before the
+        // callback that will eventually clear it could possibly run.
+        callback_pending_[slot].store(true, std::memory_order_release);
+        CUDA_CHECK(cudaLaunchHostFunc(signal_stream_.get(), publish_signal_callback, &ctx));
+
         write_slot_ = slot ^ 1;
-
-        metrics_.n_arbitrage_signals.fetch_add(1U, std::memory_order_relaxed);
-        metrics_.last_ym_action.store(sig.yang_mills_action, std::memory_order_relaxed);
-        metrics_.last_harmonic_dims.store(
-            hodge_ws_.n_harmonic_dims, std::memory_order_relaxed);
     }
 
 

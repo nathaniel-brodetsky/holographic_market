@@ -317,6 +317,25 @@ int main(int argc, char **argv) {
 
     const auto process_signal = [&]() {
         gpu_pipeline.run_once();
+
+        // FIX (2026-09-06, post Finding-1-step-4/N regression): this
+        // replay loop has no wall-clock gap between run_once() and the
+        // last_signal()/last_topology() reads below -- ReplayMode::Fastest
+        // drives iterations back-to-back as fast as the ring buffer will
+        // allow. record_signal() (called inside run_once()) publishes
+        // asynchronously via a GPU callback now; without waiting for it
+        // here, last_signal()/last_topology() would read the PREVIOUS
+        // tick's data paired with THIS tick's (always-synchronous)
+        // LobSoA mid-price/spread reads, on nearly every iteration.
+        // Caught via a ~52% Terminal PnL regression with near-identical
+        // funnel counts -- see wait_for_pending_signal()'s comment
+        // (cuda_pipeline.cuh) for the full explanation. main_live.cpp
+        // does NOT need this call: its drain loop polls with a real 2ms
+        // sleep between checks, which is ample time for the callback
+        // (low single-digit microseconds) to complete before the next
+        // read in practice.
+        gpu_pipeline.wait_for_pending_signal();
+
         const auto sig = gpu_pipeline.last_signal();
 
         // FIX (2026-09-06): this used to be `> 1e-4F`, a second,

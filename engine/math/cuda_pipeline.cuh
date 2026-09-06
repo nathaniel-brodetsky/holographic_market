@@ -188,6 +188,33 @@ struct SignalRecord
     bool          floer_instanton_found{false};
 };
 
+// FIX (Finding 1, step 4/N -- 2026-09-06 hardening): context for
+// record_signal()'s cudaLaunchHostFunc callback. Exactly TWO instances
+// exist (see CudaPipeline::pending_publish_[2] below), one per double-
+// buffer slot -- NOT a per-tick heap allocation, and not an unbounded
+// pool. This relies on a documented CUDA guarantee: operations enqueued
+// on the same stream execute in strict FIFO order, and a stream will not
+// begin any operation enqueued after a cudaLaunchHostFunc call until
+// that host function has returned. Since every tick's copy+callback for
+// a given slot is enqueued on signal_stream_ strictly before the NEXT
+// tick that reuses that same slot (two ticks later, given only 2 slots),
+// by the time slot A's buffer is written to again, slot A's PREVIOUS
+// callback is guaranteed to have already completed and be safe to
+// overwrite/reuse -- no extra in-flight flags or locks needed.
+//
+// CRITICAL CONSTRAINT: the callback that reads this struct
+// (publish_signal_callback in cuda_pipeline.cu) runs on an internal CUDA
+// driver thread and must NEVER call any CUDA API and must be fast --
+// it blocks signal_stream_ from proceeding until it returns.
+struct PendingSignalPublish
+{
+    class CudaPipeline *self{nullptr};
+    int                 slot{0};
+    std::uint64_t       idx{0U};
+    SignalRecord        rec{};      // max_curl/mean_curl filled in by the callback
+    int                 n_edges{0};
+};
+
     struct TopologySnapshot {
         const float* harmonic_flow{nullptr};
         const int*   edge_src{nullptr};
@@ -195,8 +222,23 @@ struct SignalRecord
         int          n_edges{0};
     };
 
+// FIX (Finding 1, step 4/N): forward-declared here so CudaPipeline's
+// friend declaration refers to this exact free function. Defined in
+// cuda_pipeline.cu. See PendingSignalPublish's comment above for the
+// CUDA-stream-ordering guarantee that makes this safe with only 2
+// reused contexts.
+void CUDART_CB publish_signal_callback(void *user_data) noexcept;
+
 class CudaPipeline final
 {
+    // FIX (Finding 1, step 4/N): this callback runs on an internal CUDA
+    // driver thread (via cudaLaunchHostFunc in record_signal()) and needs
+    // direct access to h_curl_out_, signal_history_, signal_write_idx_,
+    // published_topo_slot_, and metrics_ -- friend rather than public
+    // accessors, since none of this should be part of the public API,
+    // only this one specific callback needs it.
+    friend void CUDART_CB publish_signal_callback(void *user_data) noexcept;
+
 public:
     CudaPipeline(
         holo::core::LobSoA  &lob_soa,
@@ -241,6 +283,37 @@ public:
     }
 
     [[nodiscard]] const PipelineMetrics &metrics() const noexcept { return metrics_; }
+
+    // FIX (Finding 1, step 4/N -- 2026-09-06 hardening, post-regression):
+    // record_signal() is now async (published via a cudaLaunchHostFunc
+    // callback on signal_stream_ -- see cuda_pipeline.cu). That's safe
+    // and beneficial for callers with real wall-clock gaps between polls
+    // (main_live.cpp's drain loop polls every 2ms with a real sleep,
+    // giving the callback -- typically low single-digit microseconds --
+    // ample time to complete before the next read).
+    //
+    // It is NOT safe to skip this for callers with a tight, back-to-back
+    // loop and no wall-clock gap between run_once() and the immediately-
+    // following last_signal()/last_topology() call -- such a caller would
+    // read last_signal()/last_topology() before the just-enqueued
+    // callback has necessarily fired, silently getting the PREVIOUS
+    // tick's data paired with THIS tick's (always-synchronous, unrelated)
+    // LobSoA mid-price/spread reads. That mismatch was caught via a
+    // backtest regression (Terminal PnL dropped ~52% after step 4/N,
+    // despite near-identical funnel counts) -- systematically stale
+    // topology paired with fresh prices produces materially different,
+    // not just noisier, trading decisions every single tick.
+    //
+    // main_backtest.cpp's replay loop is exactly this tight-loop case
+    // (ReplayMode::Fastest has no inter-tick sleep at all) -- call this
+    // right after run_once() there, before reading last_signal()/
+    // last_topology(), to restore the pre-step-4 synchronous guarantee
+    // for that call site specifically, without giving up the async
+    // benefit for main_live.cpp's genuinely-gapped polling pattern.
+    void wait_for_pending_signal() noexcept
+    {
+        cudaStreamSynchronize(signal_stream_.get());
+    }
 
     // Diagnostic for tracking down poll_wake_to_signal_noticed spikes:
     // how many consecutive run_once() ticks had zero edges survive
@@ -341,6 +414,24 @@ private:
     // with the store at the end of record_signal().
     int                    write_slot_{0};
     std::atomic<int>       published_topo_slot_{0};
+
+    // FIX (Finding 1, step 4/N): exactly 2 reused contexts, one per
+    // double-buffer slot -- see PendingSignalPublish's comment
+    // (cuda_pipeline.cuh) for why this is safe without extra locking
+    // FOR THE GPU-SIDE BUFFERS (h_curl_out_ etc). callback_pending_ is a
+    // separate, necessary guard for the ctx struct ITSELF: unlike
+    // h_curl_out_[slot], pending_publish_[slot] is written directly by
+    // this (CPU) thread, not via a stream-ordered GPU operation -- so
+    // CUDA's same-stream FIFO guarantee does NOT protect it. Without this
+    // flag, a sufficiently delayed driver callback thread could still be
+    // reading pending_publish_[slot] from tick N while this thread
+    // overwrites it for tick N+2, a genuine data race on plain memory.
+    // record_signal() checks this (acquire) before reusing a slot's ctx
+    // and falls back to cudaStreamSynchronize() in the rare case it's
+    // still set; publish_signal_callback() clears it (release) as its
+    // last action.
+    PendingSignalPublish   pending_publish_[2]{};
+    std::atomic<bool>      callback_pending_[2]{};
 
     // See zero_edge_streak_max()/zero_edge_ticks_total() above.
     std::atomic<std::uint64_t> zero_edge_streak_current_{0U};
