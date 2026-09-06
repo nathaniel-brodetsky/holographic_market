@@ -215,10 +215,27 @@ public:
 
     [[nodiscard]] TopologySnapshot last_topology() const noexcept
     {
+        // FIX (Finding 1, step 3/N -- 2026-09-06 hardening): reads whichever
+        // slot was last fully published by record_signal(), via an
+        // acquire load paired with the release store at the end of that
+        // function. main_live.cpp calls this from the main thread while
+        // pipeline.run_continuous() runs record_signal() on a separate
+        // pipeline_thread -- this is genuine cross-thread access, so a
+        // plain int slot index would not be safe here; this needs the
+        // same acquire/release discipline already used for
+        // signal_write_idx_ below. The double buffer itself (h_harmonic_out_[2]
+        // etc.) exists so a future async record_signal() (writing via
+        // cudaLaunchHostFunc instead of a blocking cudaStreamSynchronize)
+        // can safely start writing the OTHER slot while a caller might
+        // still be reading the last-published one -- with a single
+        // buffer, that would be the exact same class of torn-read bug
+        // Finding 3 fixed on the GPU-ingest side, just on the signal-
+        // output side instead.
+        const int slot = published_topo_slot_.load(std::memory_order_acquire);
         return TopologySnapshot{
-            .harmonic_flow = h_harmonic_out_,
-            .edge_src      = h_edge_src_,
-            .edge_dst      = h_edge_dst_,
+            .harmonic_flow = h_harmonic_out_[slot],
+            .edge_src      = h_edge_src_[slot],
+            .edge_dst      = h_edge_dst_[slot],
             .n_edges       = last_signal().n_edges
         };
     }
@@ -286,10 +303,15 @@ private:
     HodgeWorkspace   hodge_ws_;
     FloerWorkspace   floer_ws_;
 
-    float *h_harmonic_out_{nullptr};
-    float *h_curl_out_{nullptr};
-    int   *h_edge_src_{nullptr};
-    int   *h_edge_dst_{nullptr};
+    // Double-buffered: h_harmonic_out_[write_slot_] etc. is what
+    // record_signal() is currently writing into; h_*_[published_topo_slot_]
+    // is the last fully-completed slot, safe for last_topology() to read
+    // from any thread. See last_topology()'s comment above for why this
+    // needs to be double-buffered rather than a single pointer.
+    float *h_harmonic_out_[2]{nullptr, nullptr};
+    float *h_curl_out_[2]{nullptr, nullptr};
+    int   *h_edge_src_[2]{nullptr, nullptr};
+    int   *h_edge_dst_[2]{nullptr, nullptr};
 
     PipelineMetrics  metrics_;
 
@@ -309,6 +331,16 @@ private:
 
     std::uint64_t last_lob_generation_{0U};
     int           sm_count_{0};
+
+    // See last_topology()'s comment above. write_slot_ is only ever
+    // touched by the pipeline thread (record_signal() runs there
+    // exclusively), so it needs no synchronization of its own -- it's
+    // plain single-writer state, same reasoning as last_lob_generation_
+    // above. published_topo_slot_ is the cross-thread-visible one: it's
+    // what last_topology() actually reads, via acquire/release paired
+    // with the store at the end of record_signal().
+    int                    write_slot_{0};
+    std::atomic<int>       published_topo_slot_{0};
 
     // See zero_edge_streak_max()/zero_edge_ticks_total() above.
     std::atomic<std::uint64_t> zero_edge_streak_current_{0U};

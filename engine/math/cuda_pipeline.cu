@@ -44,13 +44,19 @@ namespace holo::cuda
             k_max_triangles,
             compute_stream_);
 
-        h_harmonic_out_ = pinned_alloc<float>(static_cast<size_t>(k_max_edges));
-        h_edge_src_ = pinned_alloc<int>(k_max_edges);
-        h_edge_dst_ = pinned_alloc<int>(k_max_edges);
-        h_curl_out_ = pinned_alloc<float>(static_cast<size_t>(k_max_edges));
+        h_harmonic_out_[0] = pinned_alloc<float>(static_cast<size_t>(k_max_edges));
+        h_harmonic_out_[1] = pinned_alloc<float>(static_cast<size_t>(k_max_edges));
+        h_edge_src_[0] = pinned_alloc<int>(k_max_edges);
+        h_edge_src_[1] = pinned_alloc<int>(k_max_edges);
+        h_edge_dst_[0] = pinned_alloc<int>(k_max_edges);
+        h_edge_dst_[1] = pinned_alloc<int>(k_max_edges);
+        h_curl_out_[0] = pinned_alloc<float>(static_cast<size_t>(k_max_edges));
+        h_curl_out_[1] = pinned_alloc<float>(static_cast<size_t>(k_max_edges));
 
-        std::memset(h_harmonic_out_, 0, static_cast<size_t>(k_max_edges) * sizeof(float));
-        std::memset(h_curl_out_, 0, static_cast<size_t>(k_max_edges) * sizeof(float));
+        std::memset(h_harmonic_out_[0], 0, static_cast<size_t>(k_max_edges) * sizeof(float));
+        std::memset(h_harmonic_out_[1], 0, static_cast<size_t>(k_max_edges) * sizeof(float));
+        std::memset(h_curl_out_[0], 0, static_cast<size_t>(k_max_edges) * sizeof(float));
+        std::memset(h_curl_out_[1], 0, static_cast<size_t>(k_max_edges) * sizeof(float));
 
         // Stage VI: fixed-size clustering buffers, allocated once here and
         // never resized -- same "zero allocations after warmup" contract
@@ -95,10 +101,14 @@ namespace holo::cuda
 
         delete gpu_mirror_;
 
-        if (h_harmonic_out_)      cudaFreeHost(h_harmonic_out_);
-        if (h_curl_out_)          cudaFreeHost(h_curl_out_);
-        if (h_edge_src_)          cudaFreeHost(h_edge_src_);
-        if (h_edge_dst_)          cudaFreeHost(h_edge_dst_);
+        if (h_harmonic_out_[0]) cudaFreeHost(h_harmonic_out_[0]);
+        if (h_harmonic_out_[1]) cudaFreeHost(h_harmonic_out_[1]);
+        if (h_curl_out_[0])     cudaFreeHost(h_curl_out_[0]);
+        if (h_curl_out_[1])     cudaFreeHost(h_curl_out_[1]);
+        if (h_edge_src_[0])     cudaFreeHost(h_edge_src_[0]);
+        if (h_edge_src_[1])     cudaFreeHost(h_edge_src_[1]);
+        if (h_edge_dst_[0])     cudaFreeHost(h_edge_dst_[0]);
+        if (h_edge_dst_[1])     cudaFreeHost(h_edge_dst_[1]);
         if (h_cluster_features_)  cudaFreeHost(h_cluster_features_);
         if (d_cluster_features_)  device_free(d_cluster_features_);
     }
@@ -295,34 +305,53 @@ namespace holo::cuda
         if (sig.n_edges <= 0)
             return;
 
+        // FIX (Finding 1, step 3/N): write into write_slot_, the buffer
+        // NOT currently exposed by last_topology() (which reads
+        // published_topo_slot_, only advanced to this slot once we're
+        // fully done below). write_slot_ is pipeline-thread-only state --
+        // record_signal() only ever runs on the pipeline thread -- so no
+        // synchronization is needed to read/toggle it, only the
+        // eventually-cross-thread-visible published_topo_slot_ needs
+        // atomics.
+        const int slot = write_slot_;
+
         copy_signal_to_host(
             sig,
-            h_harmonic_out_,
-            h_curl_out_,
+            h_harmonic_out_[slot],
+            h_curl_out_[slot],
             sig.n_edges,
             signal_stream_);
 
         CUDA_CHECK(cudaMemcpyAsync(
-            h_edge_src_, hodge_ws_.d_edge_src,
+            h_edge_src_[slot], hodge_ws_.d_edge_src,
             sig.n_edges * sizeof(int),
             cudaMemcpyDeviceToHost, signal_stream_.get()
         ));
 
         CUDA_CHECK(cudaMemcpyAsync(
-            h_edge_dst_, hodge_ws_.d_edge_dst,
+            h_edge_dst_[slot], hodge_ws_.d_edge_dst,
             sig.n_edges * sizeof(int),
             cudaMemcpyDeviceToHost, signal_stream_.get()
         ));
 
+        // NOTE: this sync is UNCHANGED from before -- still fully
+        // synchronous. The double buffer introduced in this step is
+        // deliberately not yet paired with an async completion path;
+        // it exists so a future step can flip copy_signal_to_host() /
+        // the two cudaMemcpyAsync calls above onto a cudaLaunchHostFunc
+        // callback without a torn-read window, but that callback
+        // conversion is its own separate, riskier step (step 4/N) and is
+        // not done here. This step alone changes nothing observable --
+        // it only prepares the buffer layout and publish protocol.
         CUDA_CHECK(cudaStreamSynchronize(signal_stream_));
 
         float max_curl = 0.0F;
         float mean_curl = 0.0F;
         for (int e = 0; e < sig.n_edges; ++e)
         {
-            if (h_curl_out_[e] > max_curl)
-                max_curl = h_curl_out_[e];
-            mean_curl += h_curl_out_[e];
+            if (h_curl_out_[slot][e] > max_curl)
+                max_curl = h_curl_out_[slot][e];
+            mean_curl += h_curl_out_[slot][e];
         }
         mean_curl /= static_cast<float>(sig.n_edges);
 
@@ -356,6 +385,17 @@ namespace holo::cuda
         run_floer_pass(new_rec);
         signal_history_[idx] = new_rec;
         signal_write_idx_.fetch_add(1U, std::memory_order_release);
+
+        // FIX (Finding 1, step 3/N): publish this slot as the one
+        // last_topology() should read, using the same release ordering
+        // as signal_write_idx_ above -- this pairs with the acquire load
+        // in last_topology() (cuda_pipeline.cuh). Only flip write_slot_
+        // to the OTHER buffer after this publish, so the buffer we just
+        // finished writing stays stable and readable by other threads
+        // for as long as it remains the published one (i.e. until the
+        // NEXT record_signal() call publishes its successor).
+        published_topo_slot_.store(slot, std::memory_order_release);
+        write_slot_ = slot ^ 1;
 
         metrics_.n_arbitrage_signals.fetch_add(1U, std::memory_order_relaxed);
         metrics_.last_ym_action.store(sig.yang_mills_action, std::memory_order_relaxed);
