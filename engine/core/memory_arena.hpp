@@ -9,6 +9,10 @@
 #include <cassert>
 #include <new>
 
+#ifndef NDEBUG
+#include <thread>
+#endif
+
 namespace holo::core
 {
     static constexpr std::size_t k_cache_line = 64U;
@@ -53,9 +57,64 @@ namespace holo::core
 
         MemoryArena &operator=(MemoryArena &&) = delete;
 
+        // FIX (Finding 5, 2026-09 audit hardening): MemoryArena is, and is
+        // meant to remain, a fast single-writer bump allocator -- cursor_
+        // is a plain std::size_t with zero synchronization by design, and
+        // that is correct as long as exactly one thread ever calls
+        // alloc()/alloc_span()/emplace() on a given instance. That
+        // invariant held trivially while every construction site was
+        // startup-only, single-threaded code. It stops holding the moment
+        // a natural-looking refactor spins up one feed-handler thread per
+        // venue and has each of them call arena.alloc<T>() on a shared
+        // arena at init -- two threads racing on this unsynchronized
+        // cursor_ increment don't crash cleanly, they get overlapping
+        // return pointers: two live structures silently sharing memory.
+        // That is a heap-corruption bug that only manifests as
+        // intermittent, unreproducible data corruption under specific
+        // interleavings -- the worst possible bug class for a live
+        // trading system, because it passes every deterministic backtest.
+        //
+        // Rather than retrofitting thread-safety onto this type (which
+        // would slow down the single-writer fast path for a case that
+        // should never happen), this enforces the invariant structurally:
+        // the first thread to call alloc() on an instance becomes its
+        // permanent owner for the rest of that instance's lifetime, and
+        // any later call from a different thread trips an assert in
+        // debug builds. Debug-only (NDEBUG-gated) because it exists to
+        // catch this during development/testing, not to pay a
+        // std::this_thread::get_id() call on the hot allocation path in
+        // release builds -- allocation happens at startup only under the
+        // "zero allocations after warmup" contract documented elsewhere
+        // in this codebase, so release builds get no runtime cost either
+        // way. If you genuinely need per-venue/per-thread teardown and
+        // reinit, that is a slab/pool allocator with a freelist, not this
+        // type -- don't retrofit free() semantics here; build a second
+        // allocator for that lifecycle and keep this one exactly as
+        // static-lifetime and single-owner as it is now.
+#ifndef NDEBUG
+        void check_owner_thread() noexcept
+        {
+            const auto self = std::this_thread::get_id();
+            if (owner_ == std::thread::id{})
+            {
+                owner_ = self; // first caller claims ownership
+                return;
+            }
+            assert(owner_ == self &&
+                   "MemoryArena: cross-thread alloc() detected. This arena "
+                   "is a single-writer bump allocator by design -- build a "
+                   "separate MemoryArena instance per thread/venue instead "
+                   "of sharing one across threads.");
+        }
+#else
+        void check_owner_thread() noexcept {}
+#endif
+
         template <ArenaAllocatable T>
         [[nodiscard]] T *alloc(std::size_t count = 1U) noexcept
         {
+            check_owner_thread();
+
             const std::size_t alignment = alignof(T) < k_cache_line
                                               ? alignof(T)
                                               : k_cache_line;
@@ -96,7 +155,22 @@ namespace holo::core
             return ptr;
         }
 
-        void reset() noexcept { cursor_ = 0U; }
+        // Resets the bump cursor back to zero, reclaiming the whole arena
+        // at once (there is no partial free -- see the FIX note above for
+        // why that's a deliberate limitation, not an oversight). Also
+        // releases ownership, since a reset is a natural point for a new
+        // owning thread to take over (e.g. a pooled arena instance being
+        // handed to a different worker between backtest runs). If you
+        // need a fresh arena on the SAME thread that just reset it,
+        // that's still fine -- check_owner_thread() will simply re-claim
+        // the same thread id on the next alloc() call.
+        void reset() noexcept
+        {
+            cursor_ = 0U;
+#ifndef NDEBUG
+            owner_ = std::thread::id{};
+#endif
+        }
 
         [[nodiscard]] std::size_t used() const noexcept { return cursor_; }
         [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
@@ -113,6 +187,9 @@ namespace holo::core
         std::size_t capacity_;
         std::byte *base_;
         std::size_t cursor_;
+#ifndef NDEBUG
+        std::thread::id owner_{};
+#endif
     };
 } // namespace holo::core
 
