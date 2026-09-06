@@ -55,8 +55,20 @@ struct alignas(16) GpuLobSnapshot
 // snapshots_taken / retries let us confirm in production that the writer
 // never actually starves the reader (retries should stay ~0..low single
 // digits); forced_after_max_retries should stay at 0 forever — if it
-// isn't, the bounded-retry fallback below is firing and a torn snapshot
-// may have been pushed to the GPU.
+// isn't, the retry budget was exhausted on a genuinely torn read.
+//
+// FIX (2026-09-06, Finding 3 hardening): forced_after_max_retries firing
+// used to mean "we pushed a possibly-torn snapshot to the GPU and only
+// logged it." A torn cross-instrument order-book snapshot feeding the
+// Hodge/Laplacian solver produces a mathematically well-formed but
+// physically meaningless signal -- silently, with no crash and no
+// indication in the output that anything was wrong. stage_snapshot() and
+// async_push() below now return bool and the caller (CudaPipeline::
+// transfer_lob_to_gpu()) skips the entire tick on failure instead of
+// feeding a torn snapshot into spectral pruning / Hodge decomposition.
+// forced_after_max_retries remains the counter to alert on in production;
+// it should still read 0 in steady state, but if it isn't, the tick is
+// now dropped, not silently consumed.
 struct alignas(holo::core::k_cache_line) MirrorMetrics
 {
     std::atomic<std::uint64_t> snapshots_taken{0U};
@@ -78,7 +90,11 @@ public:
     GpuLobMirror(GpuLobMirror &&)                 = delete;
     GpuLobMirror &operator=(GpuLobMirror &&)      = delete;
 
-    void async_push(std::uint64_t current_generation) noexcept;
+    // FIX (Finding 3): returns false if the seqlock retry budget was
+    // exhausted on a genuinely torn read. The caller MUST NOT treat the
+    // GPU-side buffers as valid in that case -- no cudaMemcpyAsync is
+    // issued at all when this returns false (see .cu).
+    [[nodiscard]] bool async_push(std::uint64_t current_generation) noexcept;
 
     [[nodiscard]] GpuLobSnapshot snapshot() const noexcept;
     [[nodiscard]] std::size_t n_floats()      const noexcept { return n_floats_; }
@@ -89,8 +105,10 @@ public:
 private:
     // Seqlock-guarded host-to-host copy: reads a consistent snapshot of
     // LobSoA's raw arrays into the pinned staging buffers below. Bounded
-    // retry loop -- see .cu for rationale.
-    void stage_snapshot() noexcept;
+    // retry loop -- see .cu for rationale. Returns false if the retry
+    // budget was exhausted and the copy may be torn -- caller MUST NOT
+    // treat the staging buffers as valid in that case.
+    [[nodiscard]] bool stage_snapshot() noexcept;
 
     std::size_t  n_instruments_;
     std::size_t  depth_;
@@ -129,11 +147,20 @@ struct alignas(64) PipelineMetrics
     std::atomic<std::uint64_t> n_arbitrage_signals{0U};
     std::atomic<std::uint64_t> total_transfer_ns{0U};
     std::atomic<std::uint64_t> total_decomp_ns{0U};
+    // FIX (Finding 3): counts ticks skipped whole because
+    // GpuLobMirror::async_push() reported a torn seqlock read (retry
+    // budget exhausted). Distinct from zero_edge_ticks_total_ below --
+    // that one means "the solver ran and legitimately found no active
+    // loops"; this one means "the solver did not run at all this tick
+    // because the input snapshot was not trustworthy." Should read 0 in
+    // steady state; if it isn't, correlate against MirrorMetrics::
+    // forced_after_max_retries, which increments alongside it.
+    std::atomic<std::uint64_t> n_torn_read_skips{0U};
     std::atomic<float>         last_ym_action{0.0F};
     std::atomic<int>           last_harmonic_dims{0};
 
     static constexpr std::size_t k_used =
-        5U * sizeof(std::atomic<std::uint64_t>) +
+        6U * sizeof(std::atomic<std::uint64_t>) +
         1U * sizeof(std::atomic<float>) +
         1U * sizeof(std::atomic<int>);
     std::byte _pad[64U - k_used % 64U]{};
@@ -232,7 +259,9 @@ public:
 
 private:
     void init_gpu(int device);
-    void transfer_lob_to_gpu();
+    // FIX (Finding 3): returns false when GpuLobMirror::async_push()
+    // reports a torn seqlock read. See .cu for how run_once() uses this.
+    [[nodiscard]] bool transfer_lob_to_gpu();
     void run_spectral_pruning();
     void run_hodge_decomposition();
     void record_signal(const ArbitrageSignal &sig);

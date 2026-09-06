@@ -37,7 +37,35 @@ struct alignas(64) RouterMetrics
 };
 static_assert(sizeof(RouterMetrics) == 64U);
 
-static float active_threshold() noexcept { if (const char* env = std::getenv("HOLO_THRESHOLD")) return std::strtof(env, nullptr); return 10.0f; }
+// FIX (2026-09-06 debugging session): these used to be a single
+// active_threshold() shared between the tick-level yang_mills_action gate
+// and the per-edge harmonic_flow gate. Those are two physically distinct
+// quantities -- yang_mills_action is a scalar curvature of the whole
+// graph for this tick; harmonic_flow is a per-edge flow magnitude -- and
+// coupling them to one constant meant a value that happened to gate one
+// correctly could silently mis-gate the other. That is exactly what
+// caused SignalRouter::route() to return 0 routed edges on every single
+// tick of a full backtest run: the shared default (10.0f) was three
+// orders of magnitude above the observed yang_mills_action scale (~1e-2
+// on real 2024-03-15 BTCUSDT/ETHUSDT/SOLUSDT/BNBUSDT data), so every call
+// was suppressed at the very first check in route(), before the per-edge
+// loop ever ran.
+//
+// Both defaults below (0.005f) are the value that was confirmed, by
+// direct instrumentation, to let signals through on that one day's data.
+// They are NOT walk-forward-validated and should NOT be treated as
+// production-ready constants -- run infra/run_wfo.sh across multiple
+// non-overlapping windows before trusting either value out of sample.
+static float active_ym_threshold() noexcept {
+    if (const char* env = std::getenv("HOLO_YM_THRESHOLD")) return std::strtof(env, nullptr);
+    return 0.005f;   // TODO: replace with a WFO-validated value, not a guess.
+}
+static float active_edge_threshold() noexcept {
+    if (const char* env = std::getenv("HOLO_EDGE_THRESHOLD")) return std::strtof(env, nullptr);
+    return 0.005f;   // TODO: independently calibrate -- do not assume this
+                      // should equal active_ym_threshold() just because
+                      // today's single test value happens to work for both.
+}
 
 class SignalRouter final
 {
@@ -61,7 +89,7 @@ public:
     {
         metrics_.signals_processed.fetch_add(1U, std::memory_order_relaxed);
 
-        if (sig.yang_mills_action < active_threshold())
+        if (sig.yang_mills_action < active_ym_threshold())
         {
             metrics_.signals_suppressed.fetch_add(1U, std::memory_order_relaxed);
             return 0U;
@@ -70,29 +98,6 @@ public:
         const std::size_t n_edges = h_curl_flow.size();
         if (n_edges == 0U) return 0U;
 
-        // Instrument-disjoint top-K. Picking the raw top-K edges by
-        // strength (the old approach) can select several edges that all
-        // share one instrument (e.g. BTC is in 3 of the 6 edges of a
-        // 4-instrument complete graph) -- those then race each other to
-        // the exchange, all priced off the same local book snapshot for
-        // that shared instrument. By the time the second/third order
-        // arrives, the first may have already moved the real book, so
-        // they're no longer valid post-only prices -- this is what was
-        // producing repeated "could not be executed as maker" rejects
-        // and tripping the circuit breaker, even after adding a
-        // one-tick pricing safety margin (see main_live.cpp
-        // safe_maker_price()) -- the margin doesn't help when the
-        // *same* instrument gets re-priced by a second in-flight order
-        // a couple milliseconds later.
-        //
-        // Fix: greedily fill each of the k_signal_router_top_k output
-        // slots with the strongest remaining edge whose BOTH endpoints
-        // are not yet claimed by an edge already selected in this same
-        // call. Guarantees every edge in one routed batch touches
-        // disjoint instruments. O(top_k * n_edges), no allocation --
-        // n_edges is small (6 for today's 4-instrument complete graph),
-        // so this is cheap even though it's less clever than the old
-        // running-min-slot scan.
         static constexpr std::uint32_t kNoInstrument = 0xFFFFFFFFU;
         std::array<std::uint32_t, k_signal_router_top_k * 2U> used_instruments{};
         for (auto& u : used_instruments) u = kNoInstrument;
@@ -114,7 +119,7 @@ public:
             for (std::size_t e = 0U; e < n_edges; ++e)
             {
                 const float af = (h_curl_flow[e] < 0.0F) ? -h_curl_flow[e] : h_curl_flow[e];
-                if (af < active_threshold()) continue;
+                if (af < active_edge_threshold()) continue;
                 if (e >= h_edge_src.size() || e >= h_edge_dst.size()) continue;
 
                 const auto src = static_cast<std::uint32_t>(h_edge_src[e]);

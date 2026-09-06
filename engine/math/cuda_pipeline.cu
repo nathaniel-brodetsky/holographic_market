@@ -125,17 +125,32 @@ namespace holo::cuda
             prop.major, prop.minor);
     }
 
-    void CudaPipeline::transfer_lob_to_gpu()
+    // FIX (2026-09-06, Finding 3 hardening): returns bool now. When
+    // gpu_mirror_->async_push() reports a torn seqlock read, this
+    // deliberately does NOT advance last_lob_generation_, does NOT wait on
+    // ev_transfer_done_, and does NOT touch metrics_ transfer counters --
+    // there was no transfer. Not advancing last_lob_generation_ means the
+    // next run_once() call retries against this same generation with a
+    // fresh seqlock attempt (the writer burst that caused the tear is, by
+    // construction, over by then in the overwhelming majority of cases).
+    bool CudaPipeline::transfer_lob_to_gpu()
     {
         const uint64_t gen =
             lob_soa_.stats().total_updates.load(std::memory_order_acquire);
 
         if (gen == last_lob_generation_)
-            return;
+            return true;   // nothing new -- not a failure, just a no-op
 
         ev_transfer_start_.record(transfer_stream_);
-        gpu_mirror_->async_push(gen);
+        const bool pushed = gpu_mirror_->async_push(gen);
         ev_transfer_done_.record(transfer_stream_);
+
+        if (!pushed) [[unlikely]]
+        {
+            // Torn snapshot -- do not wait on this transfer, do not
+            // advance last_lob_generation_, do not touch transfer metrics.
+            return false;
+        }
 
         CUDA_CHECK(cudaStreamWaitEvent(
             compute_stream_, ev_transfer_done_.get(), 0));
@@ -148,6 +163,7 @@ namespace holo::cuda
 
         metrics_.total_transfer_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
         metrics_.n_transfers.fetch_add(1U, std::memory_order_relaxed);
+        return true;
     }
 
     void CudaPipeline::run_spectral_pruning()
@@ -387,11 +403,27 @@ namespace holo::cuda
         last_cluster_refit_signal_count_ = total;
     }
 
+    // FIX (2026-09-06, Finding 3 hardening): transfer_lob_to_gpu() now
+    // returns bool. When it reports false (torn seqlock read on the LOB
+    // mirror's staging buffer), this skips run_spectral_pruning(),
+    // run_hodge_decomposition(), and everything downstream entirely for
+    // this tick -- a torn cross-instrument snapshot must never reach the
+    // solver. n_torn_read_skips is a distinct counter from the zero-edge
+    // streak below: that one means "the solver ran and legitimately found
+    // no active loops"; this one means "the solver did not run at all
+    // because the input was not trustworthy."
     void CudaPipeline::run_once()
     {
         const uint64_t t_run_once_start = pipeline_now_ns();
 
-        transfer_lob_to_gpu();
+        if (!transfer_lob_to_gpu()) [[unlikely]]
+        {
+            metrics_.n_torn_read_skips.fetch_add(1U, std::memory_order_relaxed);
+            core::g_latency.record(core::Stage::GpuRunOnce,
+                                    pipeline_now_ns() - t_run_once_start);
+            return;
+        }
+
         run_spectral_pruning();
         run_hodge_decomposition();
 

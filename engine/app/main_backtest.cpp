@@ -131,6 +131,18 @@ struct PnlTracker {
     std::uint64_t           filtered{0U};
     std::uint64_t           prev_signal_ts_ns{0U};
 
+    // [DIAG] Funnel counters added during the 2026-09-06 debugging session
+    // to trace exactly where signals die between GPU generation and
+    // executed trade. record()'s three early returns previously exited
+    // silently with no counter at all, so "Filtered: 0" in print_report()
+    // could mean either "the cost filter never rejected anything" or "we
+    // never even reached the cost filter" -- those are very different
+    // diagnoses and were previously indistinguishable from the printed
+    // report alone.
+    std::uint64_t           rejected_mid_invalid{0U};
+    std::uint64_t           rejected_index_oob{0U};
+    std::uint64_t           rejected_not_warm{0U};
+
     // Sized as k_feed_n_instruments^2 (a full pairwise matrix), not a bare
     // "16" — previously this, the bounds check below, and the LobSoA/
     // SignalRouter construction in main() each hardcoded "4" independently;
@@ -146,18 +158,18 @@ struct PnlTracker {
         float                           spread_price,
         const holo::cuda::SignalRecord  &sig) noexcept
     {
-        if (mid_src <= 0.0F || mid_dst <= 0.0F) return;
+        if (mid_src <= 0.0F || mid_dst <= 0.0F) { ++rejected_mid_invalid; return; }
 
         const std::size_t src = static_cast<std::size_t>(edge.src_instrument);
         const std::size_t dst = static_cast<std::size_t>(edge.dst_instrument);
-        if (src >= holo::net::k_feed_n_instruments || dst >= holo::net::k_feed_n_instruments) return;
+        if (src >= holo::net::k_feed_n_instruments || dst >= holo::net::k_feed_n_instruments) { ++rejected_index_oob; return; }
 
         const double log_ratio = std::log(static_cast<double>(mid_dst)
                                         / static_cast<double>(mid_src));
         EwmaPair &bl = baselines[src * holo::net::k_feed_n_instruments + dst];
         const double z_score = bl.update(log_ratio);
 
-        if (!bl.warm) return;
+        if (!bl.warm) { ++rejected_not_warm; return; }
 
         const float signal_strength = std::tanh(edge.harmonic_flow);
         const float sigma_bps   = bl.sigma_bps();
@@ -292,20 +304,45 @@ int main(int argc, char **argv) {
     std::uint64_t local_count = 0U;
     LobUpdate     u{};
 
+    // [DIAG] Funnel counters for the two decision points that live in this
+    // lambda (yang_mills_action early-out, and whether the router actually
+    // produced any routable edges) -- see PnlTracker's rejected_* counters
+    // above for the three decision points inside record() itself. Together
+    // these six numbers span the entire path from "GPU produced a signal"
+    // to "trade executed", so a run that ends with zero executed trades
+    // can be localized to one specific stage instead of guessed at.
+    std::uint64_t diag_above_threshold = 0U;
+    std::uint64_t diag_topo_ok         = 0U;
+    std::uint64_t diag_routed_total    = 0U;
+
     const auto process_signal = [&]() {
         gpu_pipeline.run_once();
         const auto sig = gpu_pipeline.last_signal();
 
-        if (sig.yang_mills_action > 1e-4F) {
+        // FIX (2026-09-06): this used to be `> 1e-4F`, a second,
+        // independent threshold on yang_mills_action duplicated from
+        // SignalRouter's own gate (previously a shared active_threshold()
+        // default of 10.0f -- three orders of magnitude off the observed
+        // signal scale, which is why this pipeline routed zero edges on
+        // every tick until instrumented and traced). Real gating on
+        // yang_mills_action now lives solely in
+        // SignalRouter::active_ym_threshold() (see signal_router.hpp) so
+        // there is exactly one source of truth for this value. This is
+        // now just a cheap `> 0` early-out to skip touching topology at
+        // all when the GPU pipeline found no active loops this tick.
+        if (sig.yang_mills_action > 0.0F) {
+            ++diag_above_threshold;
             const auto topo = gpu_pipeline.last_topology();
 
             if (topo.n_edges > 0 && topo.harmonic_flow != nullptr) {
+                ++diag_topo_ok;
                 const std::size_t n_routed = router.route(
                     sig,
                     std::span<const float>{topo.harmonic_flow, static_cast<std::size_t>(topo.n_edges)},
                     std::span<const int>{topo.edge_src,        static_cast<std::size_t>(topo.n_edges)},
                     std::span<const int>{topo.edge_dst,        static_cast<std::size_t>(topo.n_edges)},
                     top_edges);
+                diag_routed_total += n_routed;
 
                 for (std::size_t r = 0U; r < n_routed; ++r) {
                     const auto &re = top_edges[r];
@@ -346,6 +383,38 @@ int main(int argc, char **argv) {
     std::printf("  Updates dropped  : %llu\n", static_cast<unsigned long long>(rm.updates_dropped.load()));
     std::printf("  Push wait (diag) : %.2f s (producer time spent blocked on a full ring)\n",
                  static_cast<double>(rm.push_wait_ns.load()) / 1e9);
+
+    const auto &gpu_m    = gpu_pipeline.metrics();
+    const auto &router_m = router.metrics();
+    std::printf("  [DIAG] GPU calls total       : %llu\n",
+                static_cast<unsigned long long>(local_count / k_gpu_batch));
+    std::printf("  [DIAG] Zero-edge ticks total : %llu\n",
+                static_cast<unsigned long long>(gpu_pipeline.zero_edge_ticks_total()));
+    std::printf("  [DIAG] Zero-edge streak max  : %llu\n",
+                static_cast<unsigned long long>(gpu_pipeline.zero_edge_streak_max()));
+    std::printf("  [DIAG] Arbitrage signals     : %llu\n",
+                static_cast<unsigned long long>(gpu_m.n_arbitrage_signals.load()));
+    std::printf("  [DIAG] Last YM action        : %.8f\n",
+                static_cast<double>(gpu_m.last_ym_action.load()));
+    std::printf("  [DIAG] Last harmonic dims    : %d\n",
+                gpu_m.last_harmonic_dims.load());
+    std::printf("  [DIAG] Above zero YM action  : %llu / %llu\n",
+                static_cast<unsigned long long>(diag_above_threshold),
+                static_cast<unsigned long long>(local_count / k_gpu_batch));
+    std::printf("  [DIAG] Topo OK (routable)    : %llu\n",
+                static_cast<unsigned long long>(diag_topo_ok));
+    std::printf("  [DIAG] Routed edges total    : %llu\n",
+                static_cast<unsigned long long>(diag_routed_total));
+    std::printf("  [DIAG] Router suppressed     : %llu / %llu\n",
+                static_cast<unsigned long long>(router_m.signals_suppressed.load()),
+                static_cast<unsigned long long>(router_m.signals_processed.load()));
+    std::printf("  [DIAG] Rejected mid invalid  : %llu\n",
+                static_cast<unsigned long long>(pnl.rejected_mid_invalid));
+    std::printf("  [DIAG] Rejected index OOB    : %llu\n",
+                static_cast<unsigned long long>(pnl.rejected_index_oob));
+    std::printf("  [DIAG] Rejected not warm     : %llu\n",
+                static_cast<unsigned long long>(pnl.rejected_not_warm));
+
     pnl.flush_csv(cli.out_dir);
     return 0;
 }

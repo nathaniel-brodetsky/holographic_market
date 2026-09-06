@@ -14,10 +14,9 @@ namespace holo::cuda
         // between LOB updates, so we expect 0 retries almost always and
         // never come close to this bound. It exists purely as a defensive
         // fallback so a pathological writer burst can never turn this into
-        // an unbounded/live-locked loop -- if it is ever hit we fall back
-        // to whatever was last read (a possibly-torn snapshot) rather than
-        // stalling the pipeline thread indefinitely, and we count it so
-        // it is visible in metrics() instead of failing silently.
+        // an unbounded/live-locked loop -- if it is ever hit, stage_snapshot()
+        // now reports failure (see FIX note below) instead of falling back
+        // to a possibly-torn snapshot, and the caller drops the tick.
         constexpr int k_max_seqlock_retries = 64;
     }
 
@@ -76,7 +75,17 @@ namespace holo::cuda
         device_free(d_ask_qtys_);
     }
 
-    void GpuLobMirror::stage_snapshot() noexcept
+    // FIX (2026-09-06, Finding 3 hardening): this used to fall through and
+    // let the caller treat the staging buffers as valid even after
+    // exhausting the retry budget on a genuinely torn read -- a torn
+    // cross-instrument snapshot feeding the Hodge/Laplacian solver
+    // produces a mathematically well-formed but physically meaningless
+    // signal, silently. Now returns bool: false means the staging buffers
+    // must NOT be treated as valid this call. metrics_.forced_after_max_retries
+    // still increments so this stays visible/alertable in production, but
+    // the tick itself is now dropped by the caller (see async_push() and
+    // CudaPipeline::transfer_lob_to_gpu()) instead of silently consumed.
+    bool GpuLobMirror::stage_snapshot() noexcept
     {
         const size_t bytes = n_floats_ * sizeof(float);
 
@@ -109,24 +118,37 @@ namespace holo::cuda
 
                 if (give_up && (writer_busy || seq1 != seq2))
                 {
+                    // Retry budget exhausted on a genuinely torn read.
+                    // Do NOT let the caller treat the staging buffers as
+                    // valid -- report failure instead of falling through.
                     metrics_.forced_after_max_retries.fetch_add(1U, std::memory_order_relaxed);
-                    break;
+                    metrics_.snapshots_taken.fetch_add(1U, std::memory_order_relaxed);
+                    return false;
                 }
                 if (!writer_busy && seq1 == seq2)
                 {
-                    break; // Clean, consistent snapshot.
+                    metrics_.snapshots_taken.fetch_add(1U, std::memory_order_relaxed);
+                    return true; // Clean, consistent snapshot.
                 }
             }
 
             metrics_.retries.fetch_add(1U, std::memory_order_relaxed);
         }
-
-        metrics_.snapshots_taken.fetch_add(1U, std::memory_order_relaxed);
     }
 
-    void GpuLobMirror::async_push(std::uint64_t current_generation) noexcept
+    // FIX (Finding 3): no longer issues cudaMemcpyAsync at all when
+    // stage_snapshot() reports a torn read -- there is nothing valid in
+    // the staging buffers to transfer. Deliberately not advancing
+    // generation_ in that case means the next call will retry against
+    // the same current_generation with a fresh seqlock attempt (the
+    // writer burst that caused the tear is, by construction, over by
+    // then in the overwhelming majority of cases).
+    bool GpuLobMirror::async_push(std::uint64_t current_generation) noexcept
     {
-        stage_snapshot();
+        if (!stage_snapshot()) [[unlikely]]
+        {
+            return false;
+        }
 
         const size_t bytes = n_floats_ * sizeof(float);
         // Asynchronous copy over the PCIe bus, without blocking the CPU.
@@ -136,6 +158,7 @@ namespace holo::cuda
         CUDA_CHECK(cudaMemcpyAsync(d_bid_qtys_, stage_bid_qtys_, bytes, cudaMemcpyHostToDevice, stream_));
         CUDA_CHECK(cudaMemcpyAsync(d_ask_qtys_, stage_ask_qtys_, bytes, cudaMemcpyHostToDevice, stream_));
         generation_ = current_generation;
+        return true;
     }
 
     GpuLobSnapshot GpuLobMirror::snapshot() const noexcept

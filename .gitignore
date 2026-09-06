@@ -31,3 +31,7 @@ multi_day_results.txt
 
 # runtime artifacts (circuit breaker halt flag etc.)
 holo_halt.flag
+engine/.venv_holographic/
+.venv_holographic/
+*.bak
+engine/bin
