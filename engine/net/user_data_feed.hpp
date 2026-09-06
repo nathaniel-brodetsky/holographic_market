@@ -48,6 +48,7 @@
 #include <openssl/hmac.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <functional>
@@ -123,6 +124,37 @@ public:
     // *act* on it.
     void set_margin_call_callback(std::function<void(std::string_view)> cb) {
         on_margin_call_ = std::move(cb);
+    }
+
+    // FIX (Finding 4, 2026-09 audit hardening): wired to
+    // ExecutionEngine::force_halt()/reset_halt() by the caller (see
+    // main_live.cpp). Before this, a reconnect-time reconciliation
+    // failure only logged "skipping reconciliation this cycle, will
+    // retry on next reconnect" and otherwise changed nothing --
+    // ExecutionEngine kept accepting and sending new orders the entire
+    // time, with no verified picture of which locally-tracked orders
+    // were actually still live, filled, or canceled on the exchange.
+    // That's exactly the gap the architecture audit flagged: a fill or
+    // cancel that happened venue-side during the disconnect is invisible
+    // to the OMS until reconciliation succeeds, and "succeeds" was never
+    // enforced as a precondition for continuing to trade.
+    //
+    // Now: on_reconcile_halt_ fires proactively right after every
+    // reconnect, before reconcile_open_orders() even runs -- the window
+    // between "socket reconnected" and "we've confirmed our order state
+    // matches the exchange's" is exactly when new order submission is
+    // riskiest, so it's blocked unconditionally for that window, not
+    // just on reconciliation failure. on_reconcile_resume_ fires only
+    // once reconciliation has actually succeeded (see reconcile_open_
+    // orders()'s return value) -- if it hasn't, run() schedules periodic
+    // retries (see schedule_reconciliation_retry()) rather than silently
+    // leaving the account in an unreconciled-but-trading state until the
+    // next unrelated disconnect happens to trigger another attempt.
+    void set_halt_callback(std::function<void(std::string_view)> cb) {
+        on_reconcile_halt_ = std::move(cb);
+    }
+    void set_resume_callback(std::function<void()> cb) {
+        on_reconcile_resume_ = std::move(cb);
     }
 
 private:
@@ -211,10 +243,36 @@ private:
         co_await ws.async_handshake(ws_host_, target, asio::use_awaitable);
         std::cerr << "[UserDataFeed] connected: " << target << "\n";
 
+        // FIX (Finding 4): a new connection's generation number -- lets a
+        // background reconciliation-retry coroutine (spawned below, or by
+        // schedule_reconciliation_retry()) detect that a NEWER reconnect
+        // has since happened and quietly stand down instead of acting on
+        // stale state (e.g. calling on_reconcile_resume_() for a
+        // connection that's already been superseded).
+        const uint64_t my_generation = ++reconcile_generation_;
+
+        // FIX (Finding 4): block new order submission unconditionally for
+        // the window between "socket reconnected" and "we've confirmed
+        // our order state matches the exchange's" -- see set_halt_
+        // callback()'s comment above for the full rationale. This fires
+        // on EVERY reconnect, not just ones where reconciliation later
+        // fails, because until reconcile_open_orders() actually returns
+        // true, we do not yet know our local order state is trustworthy.
+        if (on_reconcile_halt_) {
+            on_reconcile_halt_("reconnected -- reconciling order state before allowing new orders");
+        }
+
         // Binance does not replay missed events on reconnect -- anything
         // that happened during the gap is gone unless we go fetch it
         // ourselves. See the file-level comment above reconcile_open_orders().
-        reconcile_open_orders();
+        if (reconcile_open_orders()) {
+            if (on_reconcile_resume_) on_reconcile_resume_();
+        } else {
+            std::cerr << "[UserDataFeed] reconcile: initial attempt failed -- "
+                         "remaining halted and retrying in the background "
+                         "(new orders blocked until this succeeds)\n";
+            asio::co_spawn(exec_, schedule_reconciliation_retry(my_generation), asio::detached);
+        }
 
         beast::flat_buffer buffer;
         for (;;) {
@@ -330,14 +388,19 @@ private:
     // ------------------------------------------------------------------
     // Reconciliation: see the file-level comment near the top of this
     // patch for why this exists. Runs once per successful (re)connect.
+    // Returns true only if reconciliation is now fully caught up (either
+    // there was nothing to reconcile, or every locally-live-but-exchange-
+    // closed order was successfully looked up and applied) -- false
+    // means the caller (run(), or schedule_reconciliation_retry() below)
+    // must not treat order state as trustworthy yet.
     // ------------------------------------------------------------------
-    void reconcile_open_orders() {
+    [[nodiscard]] bool reconcile_open_orders() {
         std::vector<OrderRecord> local_live;
         oms_.get_stale_orders(0, local_live);  // age threshold 0 -> every
                                                 // currently-live order,
                                                 // reusing the existing
                                                 // liveness filter.
-        if (local_live.empty()) return;
+        if (local_live.empty()) return true;   // nothing to reconcile -- trivially caught up
 
         std::string body;
         try {
@@ -345,8 +408,8 @@ private:
         } catch (const std::exception& e) {
             std::cerr << "[UserDataFeed] reconcile: openOrders REST call failed: "
                       << e.what()
-                      << " -- skipping reconciliation this cycle, will retry on next reconnect\n";
-            return;
+                      << " -- will retry in the background (new orders remain blocked)\n";
+            return false;
         }
 
         simdjson::dom::parser p;
@@ -354,7 +417,7 @@ private:
         if (auto err = p.parse(body).get(doc)) {
             std::cerr << "[UserDataFeed] reconcile: openOrders parse error: "
                       << simdjson::error_message(err) << " -- raw body: " << body << "\n";
-            return;
+            return false;
         }
 
         std::unordered_set<uint64_t> still_open_keys;
@@ -368,6 +431,7 @@ private:
             }
         }
 
+        bool all_ok = true;
         for (const auto& rec : local_live) {
             const std::string_view coid = view(rec.client_order_id);
             const uint64_t key = fnv1a64(coid);
@@ -379,11 +443,15 @@ private:
             std::cerr << "[UserDataFeed] reconcile: " << coid
                       << " is live locally but not in exchange openOrders -- fetching its "
                          "authoritative final state\n";
-            reconcile_single_order(view(rec.symbol), coid, key);
+            if (!reconcile_single_order(view(rec.symbol), coid, key)) {
+                all_ok = false;   // keep going -- attempt every order this pass,
+                                   // don't bail out on the first failure
+            }
         }
+        return all_ok;
     }
 
-    void reconcile_single_order(std::string_view symbol, std::string_view client_order_id,
+    [[nodiscard]] bool reconcile_single_order(std::string_view symbol, std::string_view client_order_id,
                                  uint64_t key) {
         std::string query = "symbol=" + std::string(symbol) +
                              "&origClientOrderId=" + std::string(client_order_id);
@@ -393,7 +461,7 @@ private:
         } catch (const std::exception& e) {
             std::cerr << "[UserDataFeed] reconcile: order lookup failed for "
                       << client_order_id << ": " << e.what() << "\n";
-            return;
+            return false;
         }
 
         simdjson::dom::parser p;
@@ -401,7 +469,7 @@ private:
         if (auto err = p.parse(body).get(doc)) {
             std::cerr << "[UserDataFeed] reconcile: order lookup parse error for "
                       << client_order_id << ": " << simdjson::error_message(err) << "\n";
-            return;
+            return false;
         }
 
         std::string_view status_str, z_str, avg_px_str;
@@ -410,7 +478,7 @@ private:
             doc["orderId"].get(exch_order_id)) {
             std::cerr << "[UserDataFeed] reconcile: malformed order lookup response for "
                       << client_order_id << ": " << body << "\n";
-            return;
+            return false;
         }
         auto _avg_err = doc["avgPrice"].get(avg_px_str); (void)_avg_err;
 
@@ -427,12 +495,55 @@ private:
         // acceptable tradeoff against leaving the OMS's status
         // permanently wrong for that order.
         if (!oms_.apply_update(key, status, cum_filled, avg_px, exch_order_id, event_ns, 0.0)) {
+            // "No matching order" here means it was already released from
+            // OMS tracking by some other path (e.g. a genuine
+            // ORDER_TRADE_UPDATE that raced this REST lookup and won) --
+            // that's a benign outcome, not a reconciliation failure: the
+            // order's terminal state IS accounted for, just via a
+            // different code path than this one.
             std::cerr << "[UserDataFeed] reconcile: apply_update found no matching order for "
                       << client_order_id << " (already released?)\n";
-        } else {
-            std::cerr << "[UserDataFeed] reconcile: recovered " << client_order_id
-                      << " -> status=" << static_cast<int>(status)
-                      << " filled=" << cum_filled << "\n";
+            return true;
+        }
+        std::cerr << "[UserDataFeed] reconcile: recovered " << client_order_id
+                  << " -> status=" << static_cast<int>(status)
+                  << " filled=" << cum_filled << "\n";
+        return true;
+    }
+
+    // FIX (Finding 4): background retry loop for a reconciliation attempt
+    // that failed on the initial post-reconnect try. Keeps ExecutionEngine
+    // halted (never calls on_reconcile_resume_) until reconcile_open_
+    // orders() actually succeeds. Bails out quietly, without resuming or
+    // halting again, if `generation` has been superseded by a newer
+    // reconnect in the meantime -- that newer connection's own run()/
+    // retry-loop instance is now the authoritative one for deciding when
+    // to resume, and this stale loop must not race it (e.g. by calling
+    // on_reconcile_resume_() based on order state as of a connection that
+    // no longer exists).
+    asio::awaitable<void> schedule_reconciliation_retry(uint64_t generation) {
+        constexpr auto kRetryInterval = std::chrono::seconds(5);
+        for (;;) {
+            asio::steady_timer t(exec_);
+            t.expires_after(kRetryInterval);
+            co_await t.async_wait(asio::use_awaitable);
+
+            if (generation != reconcile_generation_.load(std::memory_order_relaxed)) {
+                std::cerr << "[UserDataFeed] reconcile: retry loop for a superseded "
+                             "connection generation -- standing down\n";
+                co_return;
+            }
+
+            std::cerr << "[UserDataFeed] reconcile: retrying (new orders remain "
+                         "blocked until this succeeds)...\n";
+            if (reconcile_open_orders()) {
+                if (generation == reconcile_generation_.load(std::memory_order_relaxed)) {
+                    std::cerr << "[UserDataFeed] reconcile: retry succeeded -- "
+                                 "resuming order submission\n";
+                    if (on_reconcile_resume_) on_reconcile_resume_();
+                }
+                co_return;
+            }
         }
     }
 
@@ -585,6 +696,16 @@ private:
     OMSCore& oms_;
     simdjson::dom::parser parser_;
     std::function<void(std::string_view)> on_margin_call_;
+
+    // FIX (Finding 4): see set_halt_callback()/set_resume_callback()'s
+    // comments above. reconcile_generation_ is bumped on every fresh
+    // connection attempt (in run(), right after the WS handshake
+    // succeeds) so a background schedule_reconciliation_retry()
+    // coroutine from an earlier, now-superseded connection can detect
+    // that and stand down instead of acting on stale state.
+    std::function<void(std::string_view)> on_reconcile_halt_;
+    std::function<void()>                 on_reconcile_resume_;
+    std::atomic<uint64_t>                 reconcile_generation_{0U};
 };
 
 }  // namespace holo::net

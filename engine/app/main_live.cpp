@@ -193,6 +193,34 @@ int main() {
     ExecutionEngine exec(ioc.get_executor(), oms, gateway);
     exec.start_stale_order_sweeper();
 
+    // FIX (Finding 4, 2026-09 audit hardening): wire UserDataFeed's
+    // reconnect/reconciliation halt-resume protocol to ExecutionEngine's
+    // existing circuit breaker (force_halt()/reset_halt()) -- see
+    // set_halt_callback()'s comment in user_data_feed.hpp for the full
+    // rationale. Safe to register here even though ud_feed.start() was
+    // already called above: start() only posts a coroutine onto ioc,
+    // which does not begin executing until asio_thread calls ioc.run()
+    // below -- these callbacks are guaranteed registered well before
+    // that.
+    ud_feed.set_halt_callback([&](std::string_view reason) {
+        exec.force_halt(reason);
+    });
+    ud_feed.set_resume_callback([&]() {
+        exec.reset_halt();
+    });
+
+    // FIX: set_margin_call_callback() existed but was never actually
+    // wired to anything -- a real MARGIN_CALL event from the exchange
+    // was previously only logged loudly (see UserDataFeed::handle_
+    // message()), not acted on. A margin call means one or more
+    // positions are at genuine liquidation risk; the only sane default
+    // is to stop submitting new orders immediately and let a human
+    // investigate, exactly like the existing reject-burst circuit
+    // breaker already does for a different failure mode.
+    ud_feed.set_margin_call_callback([&](std::string_view) {
+        exec.force_halt("MARGIN_CALL received from exchange");
+    });
+
     // --- 6. BACKGROUND THREADS ---
     std::thread asio_thread([&ioc]() {
         auto work_guard = boost::asio::make_work_guard(ioc);
