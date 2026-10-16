@@ -165,9 +165,9 @@ private:
     {
         char buf[24];
         if (ns < 1'000ULL)                std::snprintf(buf, sizeof(buf), "%lluns", (unsigned long long)ns);
-        else if (ns < 1'000'000ULL)       std::snprintf(buf, sizeof(buf), "%.1fus", ns / 1'000.0);
-        else if (ns < 1'000'000'000ULL)   std::snprintf(buf, sizeof(buf), "%.2fms", ns / 1'000'000.0);
-        else                              std::snprintf(buf, sizeof(buf), "%.2fs", ns / 1'000'000'000.0);
+        else if (ns < 1'000'000ULL)       std::snprintf(buf, sizeof(buf), "%.1fus", static_cast<double>(ns) / 1'000.0);
+        else if (ns < 1'000'000'000ULL)   std::snprintf(buf, sizeof(buf), "%.2fms", static_cast<double>(ns) / 1'000'000.0);
+        else                              std::snprintf(buf, sizeof(buf), "%.2fs", static_cast<double>(ns) / 1'000'000'000.0);
         return std::string(buf);
     }
 

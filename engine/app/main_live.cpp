@@ -273,7 +273,7 @@ int main() {
             holo::core::g_latency.dump(stdout);
             std::cout << "[ZeroEdgeDiag] longest zero-edge streak: "
                       << pipeline.zero_edge_streak_max() << " ticks ("
-                      << (pipeline.zero_edge_streak_max() / 1000.0) << "s @ 1ms/tick), "
+                      << (static_cast<double>(pipeline.zero_edge_streak_max()) / 1000.0) << "s @ 1ms/tick), "
                       << "total zero-edge ticks: " << pipeline.zero_edge_ticks_total() << "\n";
         }
     }};
