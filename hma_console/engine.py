@@ -78,7 +78,10 @@ class Engine:
     def __init__(self, venues: list[str], short: dict, profiles: list[Profile],
                  thetas: list[float], timeout_s: float = 60.0, halflife_s: float = 300.0,
                  warmup_s: float = 1800.0, min_profit: float = 0.0, grid_ms: int = 100,
-                 day: str = ""):
+                 day: str = "", gate=None):
+        """gate: optional callable(t, buy_idx, sell_idx) -> (passed: bool, features: dict).
+        Called once per (row, pair) when a signal fires; a rejected signal is logged as
+        GATED and the simulator stays idle. gate=None reproduces research exactly."""
         self.venues = venues
         self.n = len(venues)
         self.short = short
@@ -110,6 +113,9 @@ class Engine:
         self.trades: list[dict] = []
         self.rows = 0
         self._edges = None
+        self.gate = gate
+        self._gate_cache: dict = {}
+        self.gated = 0
         self.active = 0                       # sims not idle
         self.min_theta = min(thetas)
 
@@ -142,6 +148,7 @@ class Engine:
         self.t_last = t
         self.rows += 1
         self._edges = None                    # computed lazily, once per row
+        self._gate_cache = {}
         if self.active == 0:
             # fast path: nothing pending/open -- only a new signal could change state
             if t < self.t0 + self.warmup_us:
@@ -209,20 +216,33 @@ class Engine:
             edge = self._edge(s.a, s.b)
             mu = self.mu[(s.a, s.b)]
             if (edge - mu) >= s.theta:
+                feats = None
+                if self.gate is not None:
+                    key = (s.a, s.b)
+                    if key not in self._gate_cache:
+                        self._gate_cache[key] = self.gate(t, s.a, s.b)
+                    passed, feats = self._gate_cache[key]
+                    if not passed:
+                        self.gated += 1
+                        s.cursor = t
+                        ev.append(Event("GATED", t, s.pair, s.prof.name, s.theta,
+                                        {"edge": edge, "dev": edge - mu, "features": feats}))
+                        return
                 s.sig = {"t": t, "edge": edge, "dev": edge - mu,
                          "pa": self.ask[s.a], "pb": self.bid[s.b],
-                         "qa": self.aq[s.a], "qb": self.bq[s.b]}
+                         "qa": self.aq[s.a], "qb": self.bq[s.b], "features": feats}
                 s.state = "pending"
                 self.active += 1
                 ev.append(Event("DETECT", t, s.pair, s.prof.name, s.theta,
                                 {"edge": edge, "dev": edge - mu, "pa": s.sig["pa"], "pb": s.sig["pb"],
                                  "size_a": s.sig["qa"], "size_b": s.sig["qb"],
-                                 "latency_ms": s.prof.latency_ms}))
+                                 "latency_ms": s.prof.latency_ms, "features": feats}))
 
     def _base(self, s):
         return {"day": self.day, "pair": s.pair, "theta": s.theta, "latency_ms": s.prof.latency_ms,
                 "profile": s.prof.name, "signal_ts": int(s.sig["t"]), "signal_edge": s.sig["edge"],
-                "signal_dev": s.sig["dev"]}
+                "signal_dev": s.sig["dev"],
+                **{f"f_{k}": v for k, v in (s.sig.get("features") or {}).items()}}
 
     def _arrive(self, s: _Sim, t: int, ev: list):
         pa, pb = s.sig["pa"], s.sig["pb"]

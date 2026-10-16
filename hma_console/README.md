@@ -40,3 +40,29 @@ events, all profiles) and a Markdown summary on exit.
 ```bash
 python -m hma_console parity --day 2026-09-01 --thetas 5,15 --latencies-ms 5,50
 ```
+
+## V3 analytics layer (`hma_console/analytics/`)
+Off the critical path, exactly as in the V3 design: the engine detects, the
+analytics layer only scores, and an optional gate may veto before orders go out.
+
+| module | what it computes (causally, data at or before the signal) |
+|---|---|
+| `hawkes.py` | exp-kernel Hawkes per venue × aggressor side, MLE fit (numba). Intensity, **endogenous share** (how much of the current flow is self-excited = cascade), buy/sell imbalance |
+| `wasserstein.py` | 2-Wasserstein distance between a venue's current 5-level book shape and its own 60 s baseline (quantile closed form), touch-size ratio, 5-level depth |
+| `features.py` | loads trades + books for a day, fits/caches Hawkes params, returns the feature vector for a (buy venue, sell venue) signal |
+
+Needs `trades` and `book_snapshot_5` from Tardis in addition to `quotes`.
+
+```bash
+conda install -c conda-forge numba scipy -y
+python -m hma_console replay 2026-09-01 --at 13:06:40 --analytics          # show features at every signal
+python -m hma_console replay 2026-09-01 --gate "w2_askA>=0.4"               # block signals failing a rule
+python research/v3_analytics_ab.py                                          # does any of it help? (out of sample)
+```
+Hawkes parameters for a day are always fitted on the *other* downloaded days.
+
+`research/v3_analytics_ab.py` answers whether the analytics add value: rules are
+chosen on other days, scored on the held-out day, measured as **skill** (net bps
+beyond a random subset of the same size) and checked against a **permutation
+null** (`p_family` corrects for trying many rules). Only `p_family ≤ 0.10`,
+repeated on more days, counts as evidence.

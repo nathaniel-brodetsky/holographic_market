@@ -37,6 +37,9 @@ def main(argv=None) -> int:
     r.add_argument("--at", help="HH:MM[:SS] UTC -- fast-forward to this time, then play")
     r.add_argument("--speed", default="1", help="playback speed (e.g. 1, 4, 0.25, max)")
     r.add_argument("--events-only", action="store_true", help="fast-forward between events, slow-mo on events")
+    r.add_argument("--analytics", action="store_true",
+                   help="V3 analytics layer: Hawkes + W2 features at every signal (needs trades + book_snapshot_5)")
+    r.add_argument("--gate", help="block signals unless a feature rule holds, e.g. 'w2_askA>=0.4' (implies --analytics)")
     common(r)
 
     s = sub.add_parser("shadow", help="live shadow mode on exchange websockets (no orders)")

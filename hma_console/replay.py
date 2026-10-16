@@ -37,8 +37,9 @@ def run_replay(args) -> int:
     print(f"loading {args.day} from {args.data} …", file=sys.stderr, flush=True)
     feed = TardisDay(args.data, VENUES, args.day, args.clock)
     profiles = make_profiles(fee_names, lats)
+    gate = _make_gate(args) if (args.analytics or args.gate) else None
     eng = Engine(VENUES, SHORT, profiles, [args.theta], timeout_s=args.timeout_s,
-                 halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day)
+                 halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day, gate=gate)
     sess = Session(eng, profiles, fee_names, lats, args.theta, args.clip_btc, "replay",
                    f"{args.day} ({args.clock} clock)", args.out)
     at_us = parse_at(args.day, args.at)
@@ -47,6 +48,42 @@ def run_replay(args) -> int:
     if args.no_ui:
         return _headless(feed, eng, sess)
     return _tui(feed, eng, sess, base_speed, at_us, args)
+
+
+def _make_gate(args):
+    """Analytics layer for replay: Hawkes params fitted on the OTHER downloaded days
+    (cached), features at every signal, optional blocking rule like 'w2_askA>=0.4'."""
+    from pathlib import Path
+
+    from .analytics.features import AnalyticsDay, combine, fit_day
+
+    root = Path(args.data).expanduser()
+    cache = Path(args.out).expanduser() / "analytics_cache"
+    days = sorted({p.name[:10] for p in (root / VENUES[0] / "trades").glob("*.csv.gz")})
+    others = [d for d in days if d != args.day] or [args.day]
+    if others == [args.day]:
+        print("[analytics] only this day has trades: Hawkes params are in-sample", file=sys.stderr)
+    print(f"[analytics] Hawkes params from {others}", file=sys.stderr, flush=True)
+    params = {v: {s: combine([fit_day(root, v, d, args.clock, cache)[s] for d in others])
+                  for s in ("buy", "sell")} for v in VENUES}
+    an = AnalyticsDay(root, VENUES, args.day, args.clock, params)
+    rule = None
+    if args.gate:
+        import re
+        m = re.fullmatch(r"\s*(\w+)\s*(>=|<=)\s*([-+0-9.eE]+)\s*", args.gate)
+        if not m:
+            raise SystemExit(f"--gate must look like 'w2_askA>=0.4', got {args.gate!r}")
+        rule = (m.group(1), m.group(2), float(m.group(3)))
+
+    def gate(t, a, b):
+        f = an.features(t, a, b)
+        if rule is None:
+            return True, f
+        v = f.get(rule[0])
+        if v is None or v != v:
+            return True, f
+        return (v >= rule[2]) if rule[1] == ">=" else (v <= rule[2]), f
+    return gate
 
 
 def _headless(feed, eng, sess) -> int:

@@ -50,6 +50,7 @@ class Session:
         self.lat_i = 0
         self.log: deque = deque(maxlen=log_lines)     # (t, kind, text, style)
         self.n_narrated = 0
+        self._last_gated: dict = {}
         self.stats = {p.name: ProfileStats() for p in profiles}
         self.incident = None          # {"id","t","pair","by_profile":{name: outcome dict}}
         self.incidents = 0
@@ -146,6 +147,22 @@ class Session:
             txt = (f"DETECT  {buy} cheap vs {sell}   edge {d['edge']:+6.1f} bp   "
                    f"vs norm {d['dev']:+6.1f} bp   size@touch {min(sa, sb):.2f} BTC")
             style = "bold yellow"
+            f = d.get("features")
+            if f:
+                self.log.append((e.t, "DETECT", f"{e.pair:8s} {txt}", style))
+                self.n_narrated += 1
+                txt = ("ANALYT  Hawkes {b}: sell-cascade {es:.2f}  imbalance {im:+.2f}  activity {ex:.1f}×   "
+                       "W₂ {b} asks {w2:.2f} bp  touch {tr:+.2f}  depth5 {d5:.2f} BTC").format(
+                    b=buy, es=f["hk_endo_sellA"], im=f["hk_imbA"], ex=f["hk_exciteA"],
+                    w2=f["w2_askA"], tr=f["touchr_askA"], d5=f["depth5_askA"])
+                style = "magenta"
+        elif e.kind == "GATED":
+            last = self._last_gated.get(e.pair, 0)
+            self._last_gated[e.pair] = e.t
+            if e.t - last < 1_000_000:          # one line per gated episode
+                return
+            txt = f"GATED   blocked by analytics rule   edge {d['edge']:+.1f} bp"
+            style = "dim magenta"
         elif e.kind == "ORDER":
             txt = (f"ORDER   IOC BUY {self.clip:g} {buy} @{d['buy_px']:,.1f}  |  IOC SELL {self.clip:g} "
                    f"{sell} @{d['sell_px']:,.1f}   (+{d['latency_ms']:g} ms)")
