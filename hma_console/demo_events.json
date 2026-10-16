@@ -16,12 +16,12 @@
       "duration_s": 25,
       "book_ticker": "",
       "stale_ms": null,
-      "title": "1 Sep 2026, 13:06 UTC — an opportunity that never existed",
+      "title": "1 Sep 2026, 13:06 UTC — raw data: a dip, then a frozen feed",
       "lines": [
         "Raw data: Binance top of book rebuilt from the L2 stream, no staleness check.",
-        "Binance looks 10+ bp cheaper than Bybit and OKX, and the engine 'fills'.",
-        "In fact Binance's book feed froze for 2–3 s during a liquidation cascade",
-        "while trades kept printing far away. This is what made the earlier backtest look good."
+        "At 13:06:49.8 Binance really dips to 77,400 — the first trades are genuine.",
+        "Then its book feed freezes for 2–3 s (watch AGE on the BIN row) while trades print at 77,445–77,562.",
+        "The engine keeps 'buying' at 77,400 — a price that no longer exists. Watch the session net."
       ]
     },
     {
@@ -30,11 +30,12 @@
       "duration_s": 25,
       "book_ticker": "binance-futures",
       "stale_ms": 300,
-      "title": "1 Sep 2026, 13:06 UTC — the same moment, clean data",
+      "title": "1 Sep 2026, 13:06 UTC — the same seconds, clean data",
       "lines": [
         "Binance from its native bookTicker channel; any quote older than 300 ms is ignored.",
-        "The 'opportunity' disappears: the real gap was 5–8 bp, below round-trip fees.",
-        "Every number in the closing card is computed this way."
+        "The genuine first dip is still there and nets about +1 bp a trade after fees.",
+        "The 'repeat' opportunities at 13:06:50.3–50.6 that made +7.5 bp each are gone: they were the frozen feed.",
+        "Session net: +13.9 bp on raw data, about 0 on clean data. Every number at the end is computed this way."
       ]
     },
     {
@@ -45,9 +46,10 @@
       "stale_ms": 300,
       "title": "1 Jul 2026, 22:21 UTC — a cascade, clean data",
       "lines": [
-        "Repeated dislocations across pairs within a few tens of seconds.",
-        "Watch the latency rows: taker orders on both legs mostly miss or fill one leg only.",
-        "That is why the strategy that survives quotes passively on one venue and hedges on the other."
+        "Binance wicks to 61,000 three times within 40 seconds; Bybit and OKX barely move.",
+        "At 5–50 ms both legs fill and each trade nets 0 to +5 bp after fees; at 150 ms the same events are missed.",
+        "Such cascades are where taker edge lives — rare, and only for a fast route.",
+        "Across four whole days taker-taker still nets about zero; the passive quote + hedge model is what survives."
       ]
     }
   ],

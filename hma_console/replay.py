@@ -61,18 +61,18 @@ def run_replay(args, console=None, hold_end_s: float | None = None) -> int:
         # warm-start: begin warmup + 10 min before --at instead of at midnight (EWMA half-life
         # 5 min -> start-up effect < 1%; trades can differ marginally from a full-day replay)
         start_row = feed.row_at(at_us - int((args.warmup_s + 600) * 1e6))
-        src_note = ", warm start"
+        src_note = " · warm"
     if getattr(args, "stale_ms", None):
-        src_note += f", stale>{args.stale_ms:g}ms paused"
+        src_note += f" · stale>{args.stale_ms:g}ms off"
     if bt:
-        src_note += ", book_ticker"
+        src_note += " · bookTicker"
     profiles = make_profiles(fee_names, lats)
     gate = _make_gate(args) if (args.analytics or args.gate) else None
     eng = Engine(VENUES, SHORT, profiles, [args.theta], timeout_s=args.timeout_s,
                  halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day, gate=gate,
                  stale_ms=getattr(args, "stale_ms", None))
     sess = Session(eng, profiles, fee_names, lats, args.theta, args.clip_btc, "replay",
-                   f"{args.day} ({args.clock} clock{src_note})", args.out,
+                   f"{args.day} ({args.clock}{src_note})", args.out,
                    bridge=_bridge(args, "replay"))
     base_speed = math.inf if (args.events_only or args.speed == "max") else float(args.speed)
     until_us = (at_us + int(args.duration_s * 1e6)) if (at_us and getattr(args, "duration_s", None)) else None
