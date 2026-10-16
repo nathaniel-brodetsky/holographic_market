@@ -39,7 +39,7 @@ def load_trades(root: Path, venue: str, day: str, clock: str) -> dict[str, np.nd
         raise FileNotFoundError(f"{f}  (download: python infra/tardis_free_days.py --types trades --dates {day})")
     col = _ts_col(clock)
     df = pd.read_csv(f, usecols=[col, "side"], dtype={col: np.int64, "side": "string"})
-    return {s: event_times(np.sort(df.loc[df.side == s, col].to_numpy(np.int64))) for s in SIDES}
+    return {s: event_times(df.loc[df.side == s, col].to_numpy(np.int64)) for s in SIDES}
 
 
 def load_book(root: Path, venue: str, day: str, clock: str) -> BookDay:
@@ -56,7 +56,7 @@ def fit_day(root: Path, venue: str, day: str, clock: str, cache_dir: Path,
             hours: tuple[int, ...] = (0, 4, 8, 12, 16, 20)) -> dict[str, HawkesParams]:
     """Hawkes MLE per aggressor side on one-hour windows of one day (cached)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cf = cache_dir / f"hawkes_{venue}_{day}_{clock}.json"
+    cf = cache_dir / f"hawkes_v2_{venue}_{day}_{clock}.json"     # v2: 1 ms events, half-life floor
     if cf.exists():
         d = json.loads(cf.read_text())
         return {s: HawkesParams(**d[s]) for s in SIDES}

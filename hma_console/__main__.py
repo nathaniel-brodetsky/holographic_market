@@ -45,9 +45,15 @@ def main(argv=None) -> int:
     s = sub.add_parser("shadow", help="live shadow mode on exchange websockets (no orders)")
     common(s)
 
-    p = sub.add_parser("parity", help="check engine == research/xvenue_arb.py on a day")
-    p.add_argument("rest", nargs=argparse.REMAINDER)
+    sub.add_parser("parity", help="check engine == research/xvenue_arb.py on a day "
+                                  "(all further options go to tests/test_parity.py)")
 
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["parity"]:
+        test = Path(__file__).resolve().parents[1] / "tests" / "test_parity.py"
+        sys.argv = [str(test)] + argv[1:]
+        runpy.run_path(str(test), run_name="__main__")
+        return 0
     args = ap.parse_args(argv)
     if args.cmd == "replay":
         from .replay import run_replay
@@ -59,10 +65,6 @@ def main(argv=None) -> int:
             print("shadow mode arrives in milestone M3", file=sys.stderr)
             return 2
         return run_shadow(args)
-    if args.cmd == "parity":
-        test = Path(__file__).resolve().parents[1] / "tests" / "test_parity.py"
-        sys.argv = [str(test)] + args.rest
-        runpy.run_path(str(test), run_name="__main__")
     return 0
 
 

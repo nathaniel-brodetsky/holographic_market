@@ -119,6 +119,7 @@ def main():
     ap.add_argument("--out", default="~/hma_data/results_v3_analytics")
     ap.add_argument("--skip-exact", action="store_true", help="skip stage 4")
     ap.add_argument("--permutations", type=int, default=200, help="shuffles for the null distribution")
+    ap.add_argument("--exact", help="also run stage 4 for this rule, e.g. 'w2_askA<=' or 'depth5_askA>='")
     args = ap.parse_args()
 
     root = Path(args.data).expanduser()
@@ -190,7 +191,7 @@ def main():
         return dth.net.to_numpy()[keep].sum() - keep.mean() * base_sum
 
     rng = np.random.default_rng(12345)
-    res, best_rule = [], {}
+    res, best_rule, all_rbd = [], {}, {}
     for th in thetas:
         dth = df[df.theta == th].reset_index(drop=True)
         if dth.empty:
@@ -224,6 +225,7 @@ def main():
                         "bad_removed": int((removed.net < 0).sum()), "good_lost": int((removed.net > 0).sum()),
                         "skill_bp": sk, "p_rule": p_rule, "p_family": p_fam})
             cands.append((sk, p_fam, col[2:], op, rbd))
+            all_rbd[(th, col[2:], op)] = rbd
         cands.sort(key=lambda c: -c[0])
         if cands and cands[0][0] > 0 and cands[0][1] <= 0.10:
             best_rule[th] = cands[0][2:]
@@ -242,6 +244,16 @@ def main():
     R.to_csv(out / "filter_oos.csv", index=False)
 
     # ── stage 4 ──
+    exact = {th: r for th, r in best_rule.items()}
+    if args.exact:
+        import re
+        m = re.fullmatch(r"\s*(\w+)\s*(>=|<=)\s*", args.exact)
+        if not m:
+            sys.exit("--exact must look like 'w2_askA<='")
+        for th in thetas:
+            if (th, m.group(1), m.group(2)) in all_rbd:
+                exact[th] = (m.group(1), m.group(2), all_rbd[(th, m.group(1), m.group(2))])
+    best_rule = exact
     if not args.skip_exact and best_rule:
         print("\n== Stage 4: exact re-run with the best rule actually gating (leave-one-day-out) ==", flush=True)
         for th, (feat, op, rule_by_day) in best_rule.items():

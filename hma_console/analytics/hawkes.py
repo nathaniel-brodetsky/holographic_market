@@ -14,8 +14,12 @@ fit():      maximum likelihood over one or more days (O(n) recursion, numba).
 HawkesDay:  causal look-up of lambda(t) and the endogenous share at any t,
             using only trades at or before t.
 
-Simultaneous prints (one taker order sweeping several makers share a
-timestamp) are collapsed into one event per (timestamp, side).
+Exchange feeds deliver trades in packets: one taker order sweeping several
+makers, or several orders batched into one WebSocket message, arrive with
+timestamps microseconds apart. Fitted naively, the kernel learns that
+packaging (half-lives of ~2 us). Trades are therefore aggregated into
+market events on a 1 ms grid (EVENT_BUCKET_US), and the fitted half-life
+is bounded below by MIN_HALF_LIFE_MS.
 """
 from __future__ import annotations
 
@@ -80,9 +84,18 @@ def _post_event_state(times, beta):
     return out
 
 
-def event_times(ts_us: np.ndarray) -> np.ndarray:
-    """collapse equal timestamps; return sorted unique times in microseconds"""
-    return np.unique(ts_us)
+EVENT_BUCKET_US = 1_000
+MIN_HALF_LIFE_MS = 2.0
+
+
+def event_times(ts_us: np.ndarray, bucket_us: int = EVENT_BUCKET_US) -> np.ndarray:
+    """one market event per side per bucket (first trade time in the bucket), sorted, us"""
+    ts = np.sort(np.asarray(ts_us, dtype=np.int64))
+    if len(ts) == 0:
+        return ts
+    b = ts // bucket_us
+    first = np.r_[True, b[1:] != b[:-1]]
+    return ts[first]
 
 
 def fit(windows: list[tuple[np.ndarray, int, int]]) -> HawkesParams:
@@ -98,9 +111,11 @@ def fit(windows: list[tuple[np.ndarray, int, int]]) -> HawkesParams:
     T_total = sum(T for _, T in data)
     rate = n / T_total
 
+    beta_max = math.log(2) / (MIN_HALF_LIFE_MS / 1e3)
+
     def unpack(p):
         mu = math.exp(p[0])
-        beta = math.exp(p[1])
+        beta = beta_max / (1.0 + math.exp(-p[1]))        # (0, beta_max): half-life >= floor
         br = 1.0 / (1.0 + math.exp(-p[2]))          # branching in (0, 1)
         return mu, br * beta, beta
 
@@ -111,7 +126,8 @@ def fit(windows: list[tuple[np.ndarray, int, int]]) -> HawkesParams:
     best = None
     for beta0 in (1.0, 10.0, 100.0):                # 693 ms, 69 ms, 7 ms half-lives
         for br0 in (0.5, 0.8):
-            p0 = np.array([math.log(rate * (1 - br0)), math.log(beta0), math.log(br0 / (1 - br0))])
+            p0 = np.array([math.log(rate * (1 - br0)), -math.log(beta_max / beta0 - 1.0),
+                           math.log(br0 / (1 - br0))])
             r = minimize(obj, p0, method="Nelder-Mead",
                          options={"maxiter": 2000, "xatol": 1e-4, "fatol": 1e-9})
             if best is None or r.fun < best.fun:
