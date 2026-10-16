@@ -58,8 +58,10 @@ def run_demo(args) -> int:
     if intro and not card(console, intro["title"], intro["lines"], hint, args.card_s):
         return 0
     for i, seg in enumerate(script["segments"], 1):
+        src = ("Binance native book_ticker" if seg.get("book_ticker") else "quotes rebuilt from L2") + \
+              (f", quotes older than {seg['stale_ms']:g} ms ignored" if seg.get("stale_ms") else ", no staleness filter")
         lines = seg["lines"] + ["", f"Replay: {seg['day']} from {seg['at']} UTC for {seg['duration_s']} s of market time"
-                                    + (" · analytics on" if analytics else "")]
+                                    + (" · analytics on" if analytics else ""), f"Data: {src}"]
         if not card(console, f"{i}/{len(script['segments'])}  {seg['title']}", lines, hint, args.card_s):
             return 0
         ns = argparse.Namespace(
@@ -67,7 +69,10 @@ def run_demo(args) -> int:
             events_only=False, analytics=analytics, gate=None, duration_s=seg["duration_s"], fast_start=True,
             theta=args.theta, latencies=args.latencies, fees=args.fees, clip_btc=args.clip_btc,
             timeout_s=args.timeout_s, halflife_s=args.halflife_s, warmup_s=args.warmup_s,
-            out=args.out, no_ui=False, stale_ms=getattr(args, "stale_ms", None), book_ticker="")
+            out=args.out, no_ui=False,
+            # a segment may set its own data source: raw L2-rebuilt quotes vs native book_ticker + stale filter
+            stale_ms=seg.get("stale_ms", getattr(args, "stale_ms", None)),
+            book_ticker=seg.get("book_ticker", ""))
         console.clear()
         run_replay(ns, console=console, hold_end_s=args.hold_s)
     closing = script.get("closing")

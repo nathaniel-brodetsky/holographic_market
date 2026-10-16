@@ -3,50 +3,63 @@
     "title": "HMA V3 — cross-venue dislocation engine",
     "lines": [
       "Same asset (BTC perpetual), three venues: Binance, Bybit, OKX.",
-      "Real recorded top-of-book quotes (Tardis.dev), replayed in market time.",
-      "The engine detects when one venue dislocates from the others, simulates IOC orders on both legs",
+      "Real recorded market data (Tardis.dev), replayed in market time.",
+      "The engine detects when one venue dislocates from the others, simulates orders on both legs",
       "after a latency, and settles them on later prices with real per-venue fees.",
       "SHADOW / SIMULATED FILLS — no orders are sent."
     ]
   },
   "segments": [
     {
-      "day": "2026-09-01", "at": "13:06:45", "duration_s": 25,
-      "title": "1 Sep 2026, 13:06 UTC — a dislocation with depth behind it",
+      "day": "2026-09-01",
+      "at": "13:06:45",
+      "duration_s": 25,
+      "book_ticker": "",
+      "stale_ms": null,
+      "title": "1 Sep 2026, 13:06 UTC — an opportunity that never existed",
       "lines": [
-        "Binance drops below Bybit and OKX for a moment.",
-        "Watch: DETECT → ORDER → FILL → EXIT in the log, and the edge matrix light up.",
-        "The latency panel shows the same event at 5 / 50 / 150 ms."
+        "Raw data: Binance top of book rebuilt from the L2 stream, no staleness check.",
+        "Binance looks 10+ bp cheaper than Bybit and OKX, and the engine 'fills'.",
+        "In fact Binance's book feed froze for 2–3 s during a liquidation cascade",
+        "while trades kept printing far away. This is what made the earlier backtest look good."
       ]
     },
     {
-      "day": "2026-07-01", "at": "15:22:58", "duration_s": 15,
-      "title": "1 Jul 2026, 15:23 UTC — real edge, very little size",
+      "day": "2026-09-01",
+      "at": "13:06:45",
+      "duration_s": 25,
+      "book_ticker": "binance-futures",
+      "stale_ms": 300,
+      "title": "1 Sep 2026, 13:06 UTC — the same moment, clean data",
       "lines": [
-        "Same pattern and a similar gap after fees…",
-        "…but watch 'size@touch' in the DETECT line: very little stood at that price.",
-        "Here capacity, not the signal, is the limit."
+        "Binance from its native bookTicker channel; any quote older than 300 ms is ignored.",
+        "The 'opportunity' disappears: the real gap was 5–8 bp, below round-trip fees.",
+        "Every number in the closing card is computed this way."
       ]
     },
     {
-      "day": "2026-07-01", "at": "22:21:15", "duration_s": 50,
-      "title": "1 Jul 2026, 22:21 UTC — a cascade",
+      "day": "2026-07-01",
+      "at": "22:21:15",
+      "duration_s": 50,
+      "book_ticker": "binance-futures",
+      "stale_ms": 300,
+      "title": "1 Jul 2026, 22:21 UTC — a cascade, clean data",
       "lines": [
         "Repeated dislocations across pairs within a few tens of seconds.",
-        "Compare the latency rows: what a fast route captures, a slow one misses or fills on one leg only.",
-        "This is what the infrastructure in the raise pays for."
+        "Watch the latency rows: taker orders on both legs mostly miss or fill one leg only.",
+        "That is why the strategy that survives quotes passively on one venue and hedges on the other."
       ]
     }
   ],
   "closing": {
-    "title": "What four days of real data say",
+    "title": "What four days of clean data say",
     "lines": [
-      "Data: 1 Jul, 1 Aug, 1 Sep, 1 Oct 2026 — BTC perps on Binance, Bybit, OKX (Tardis).",
-      "θ = 15 bp, 5 ms latency, BTS fee tier: 27 signals, +1.9 bp per trade after fees (exchange clock: +2.0).",
-      "Retail fee tier or 50–150 ms latency: negative. The edge exists, but only with low fees and colocation.",
-      "Order-book depth caps it: roughly $80–200 per day at 1 BTC clips, upper bound, on these four days.",
-      "Analytics layer: the W2 book-shape filter improves selection out of sample (p = 0.04); Hawkes is borderline.",
-      "Rule fixed on 16 Oct 2026; confirmation on unseen days and in live shadow mode is in progress."
+      "Data: 1 Jul, 1 Aug, 1 Sep, 1 Oct 2026 — BTC perps on Binance, Bybit, OKX (Tardis), exchange clock.",
+      "Taker on both legs: no edge after fees (+3 bp in total over 4 days at 5 ms; negative at 150 ms+).",
+      "Passive quote on one venue + taker hedge on the other (SPARK model), 10 bp trigger, 20 ms between venues:",
+      "  +2.0 bp per round trip at DMA taker fees (positive 4 days of 4), +0.7 bp at a 3.0 bp taker fee.",
+      "Statistically significant (t ≈ 5 on merged events), but small: size and live behaviour are not proven yet.",
+      "Next: BTS fee rates and server placement, more days, then a live shadow run through the SPARK bridge."
     ]
   }
 }
