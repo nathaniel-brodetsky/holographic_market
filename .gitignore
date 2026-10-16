@@ -35,3 +35,7 @@ engine/.venv_holographic/
 .venv_holographic/
 *.bak
 engine/bin
+
+# Python bytecode
+__pycache__/
+*.pyc
