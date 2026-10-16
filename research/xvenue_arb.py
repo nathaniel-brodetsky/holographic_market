@@ -169,7 +169,8 @@ def simulate_pair(book: Book, a: str, b: str, fees: dict, theta: float, latency_
                 "latency_ms": latency_ms, "signal_ts": int(t[i]), "signal_edge": float(edge[i]),
                 "signal_dev": float(edge[i] - mu[i])}
         if not fill_a and not fill_b:
-            trades.append({**base, "outcome": "missed", "gross": 0.0, "net": 0.0, "hold_ms": 0.0})
+            trades.append({**base, "outcome": "missed", "gross": 0.0, "net": 0.0, "hold_ms": 0.0,
+                           "entry_ts": int(t[j]), "exit_ts": int(t[j])})
             cursor_t = t[j]
             k += 1
             continue
@@ -181,7 +182,8 @@ def simulate_pair(book: Book, a: str, b: str, fees: dict, theta: float, latency_
             else:
                 g = math.log(pb / ask_b[j]) * 1e4
                 net = g - 2 * fees[b]
-            trades.append({**base, "outcome": "one_leg", "gross": g, "net": net, "hold_ms": 0.0})
+            trades.append({**base, "outcome": "one_leg", "gross": g, "net": net, "hold_ms": 0.0,
+                           "entry_ts": int(t[j]), "exit_ts": int(t[j])})
             cursor_t = t[j]
             k += 1
             continue
@@ -197,7 +199,8 @@ def simulate_pair(book: Book, a: str, b: str, fees: dict, theta: float, latency_
             x = min(end, len(t)) - 1; outcome = "timeout"
         gross = float(mark[x - j])
         trades.append({**base, "outcome": outcome, "gross": gross, "net": gross - rt_fees,
-                       "hold_ms": (t[x] - t[j]) / 1000.0})
+                       "hold_ms": (t[x] - t[j]) / 1000.0,
+                       "entry_ts": int(t[j]), "exit_ts": int(t[x])})
         cursor_t = t[x]
         k += 1
     return trades

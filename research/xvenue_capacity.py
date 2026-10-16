@@ -115,12 +115,20 @@ def main():
 
     rows = []
     lat_us = int(args.latency_ms * 1000)
+    exact = {"entry_ts", "exit_ts"} <= set(tr.columns)
+    if not exact:
+        print("  [WARN] trades file has no entry_ts/exit_ts (made by an older xvenue_arb.py):\n"
+              "         entry/exit instants are approximated and can land a few ms before the\n"
+              "         simulated fill/exit tick -- rerun xvenue_arb.py for exact alignment.")
     for _, r in tr.iterrows():
         a_s, b_s = r.pair.split(">")
         A, B = VENUE_BY_SHORT[a_s], VENUE_BY_SHORT[b_s]
         bA, bB = book(A, r.day), book(B, r.day)
-        t_in = int(r.signal_ts) + lat_us
-        t_out = t_in + int(r.hold_ms * 1000)
+        if exact:
+            t_in, t_out = int(r.entry_ts), int(r.exit_ts)     # same instants the simulator used
+        else:
+            t_in = int(r.signal_ts) + lat_us
+            t_out = t_in + int(r.hold_ms * 1000)
         ia, ib = bA.at(t_in), bB.at(t_in)
         xa, xb = bA.at(t_out), bB.at(t_out)
         if min(ia, ib, xa, xb) < 0:
