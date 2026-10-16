@@ -42,6 +42,10 @@ Fees per fill (bps; negative = rebate):
   --grid dma   : taker from the ALPHAWORX DMA sheet, maker 0.0 (ASSUMED, not in the sheet)
   --maker / --taker venue=bps,... override either grid.
 
+Size: --clip-btc 0.1,0.5,1 runs each clip (the queue model uses it); --depth charges every
+taker leg (hedges, timeout and trade-out exits) its sweep through the top 5 levels of
+Tardis book_snapshot_5 at the moment it executes.
+
 Conservative by construction: no queue position better than the visible size,
 no fills from book changes without a trade, no partial fills, one position per
 pair+direction, hedge always at the touch (small clips), no look-ahead in any
@@ -114,8 +118,9 @@ def align_pair(qq: pd.DataFrame, qh: pd.DataFrame, h_delay_us: int = 0):
 
 # ── the state machine ────────────────────────────────────────────────────────
 # out columns
-C_TF, C_CODE, C_GROSS, C_FEES, C_NET, C_SLIP, C_MK1S, C_HOLD, C_DEV, C_EXITWAIT = range(10)
-NCOL = 10
+C_TF, C_CODE, C_GROSS, C_FEES, C_NET, C_SLIP, C_MK1S, C_HOLD, C_DEV, C_EXITWAIT, C_TH1, C_TH2, C_TQ = range(13)
+NCOL = 13
+# C_TH1 / C_TH2: times the entry / exit taker legs hit H (on H's delayed stream), C_TQ: time of a taker leg on Q
 
 
 @njit(cache=True)
@@ -159,6 +164,7 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
     tf = 0
     th = 0
     tpos = 0
+    th1 = 0
     slip = 0.0
     mk1s = 0.0
     dev = 0.0
@@ -202,11 +208,13 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
                     out[ntr, C_FEES] = fees; out[ntr, C_NET] = gross - fees; out[ntr, C_SLIP] = slip
                     out[ntr, C_MK1S] = mk1s; out[ntr, C_HOLD] = (th - tf) / 1000.0; out[ntr, C_DEV] = dev
                     out[ntr, C_EXITWAIT] = 0.0
+                    out[ntr, C_TH1] = 0.0; out[ntr, C_TH2] = 0.0; out[ntr, C_TQ] = th
                 ntr += 1
                 phase = 0
             else:
                 phase = 2
                 tpos = th
+                th1 = th
 
         # exit hedge arrives at H
         if phase == 3 and now >= th:
@@ -219,6 +227,7 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
                 out[ntr, C_FEES] = fees; out[ntr, C_NET] = gross - fees; out[ntr, C_SLIP] = slip
                 out[ntr, C_MK1S] = mk1s; out[ntr, C_HOLD] = (th - tf) / 1000.0; out[ntr, C_DEV] = dev
                 out[ntr, C_EXITWAIT] = (th - tpos) / 1000.0
+                out[ntr, C_TH1] = th1; out[ntr, C_TH2] = th; out[ntr, C_TQ] = 0.0
             ntr += 1
             phase = 0
 
@@ -237,6 +246,7 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
                     out[ntr, C_FEES] = fees; out[ntr, C_NET] = gross - fees; out[ntr, C_SLIP] = slip
                     out[ntr, C_MK1S] = mk1s; out[ntr, C_HOLD] = (now - tf) / 1000.0; out[ntr, C_DEV] = dev
                     out[ntr, C_EXITWAIT] = (now - tpos) / 1000.0
+                    out[ntr, C_TH1] = th1; out[ntr, C_TH2] = now + lat_us + hl_us; out[ntr, C_TQ] = now + lat_us
                 ntr += 1
                 live = False
                 pend = False
@@ -321,6 +331,7 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
             out[ntr, C_FEES] = fees; out[ntr, C_NET] = gross - fees; out[ntr, C_SLIP] = slip
             out[ntr, C_MK1S] = mk1s; out[ntr, C_HOLD] = (t[k] - tf) / 1000.0; out[ntr, C_DEV] = dev
             out[ntr, C_EXITWAIT] = (t[k] - tpos) / 1000.0
+            out[ntr, C_TH1] = th1; out[ntr, C_TH2] = t[k]; out[ntr, C_TQ] = t[k] if phase == 2 else 0.0
         ntr += 1
     return min(ntr, K), nmsg, nfill
 
@@ -338,11 +349,96 @@ def parse_override(base: dict, s: str | None) -> dict:
     return base
 
 
+def load_book5_at(root: Path, venue: str, day: str, clock: str, times_us: np.ndarray):
+    """Top-5 book in force at each time (last book_snapshot_5 row at or before it).
+    Reads the file twice (timestamps, then only the needed rows in chunks) to stay light on memory.
+    Returns (bid_px, bid_sz, ask_px, ask_sz), each (len(times), 5); NaN where no snapshot yet."""
+    f = root / venue / "book_snapshot_5" / f"{day}_{SYMBOL[venue]}.csv.gz"
+    if not f.exists():
+        raise FileNotFoundError(f"{f}  (download: python infra/tardis_free_days.py --types book_snapshot_5 --dates {day})")
+    col = "local_timestamp" if clock == "local" else "timestamp"
+    ts = pd.read_csv(f, usecols=[col], dtype={col: np.int64})[col].to_numpy()
+    order = np.argsort(ts, kind="stable")
+    pos = np.searchsorted(ts[order], times_us, side="right") - 1
+    file_row = np.where(pos >= 0, order[np.maximum(pos, 0)], -1)
+    need = np.unique(file_row[file_row >= 0])
+    names = [f"{s}[{i}].{k}" for s in ("bids", "asks") for k in ("price", "amount") for i in range(5)]
+    got = {}
+    off = 0
+    for ch in pd.read_csv(f, usecols=names, dtype=np.float64, chunksize=2_000_000):
+        sel = need[(need >= off) & (need < off + len(ch))]
+        if len(sel):
+            vals = ch[names].to_numpy()[sel - off]
+            for r, v in zip(sel.tolist(), vals):
+                got[r] = v
+        off += len(ch)
+    out = np.full((len(times_us), 20), np.nan)
+    for k, r in enumerate(file_row.tolist()):
+        if r >= 0 and r in got:
+            out[k] = got[r]
+    return out[:, 0:5], out[:, 5:10], out[:, 10:15], out[:, 15:20]
+
+
+def walk_cost(px: np.ndarray, sz: np.ndarray, size: float, buy: bool):
+    """Taker cost in bps vs the touch of sweeping `size` through 5 levels (beyond level 5: at level 5's price,
+    flagged). Returns (cost_bps >= 0, short flag, missing flag)."""
+    missing = ~np.isfinite(px[:, 0])
+    px = np.where(np.isfinite(px), px, 0.0)
+    sz = np.where(np.isfinite(sz), sz, 0.0)
+    cum = np.cumsum(sz, axis=1)
+    take = np.clip(size - (cum - sz), 0.0, sz)
+    rem = np.maximum(size - cum[:, -1], 0.0)
+    last = np.where(px[:, -1] > 0, px[:, -1], px[:, 0])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vwap = ((take * px).sum(1) + rem * last) / size
+        cost = np.log(vwap / px[:, 0]) * 1e4 if buy else np.log(px[:, 0] / vwap) * 1e4
+    cost = np.where(missing, 0.0, np.maximum(cost, 0.0))
+    return cost, (rem > 1e-12) & ~missing, missing
+
+
+def add_depth_costs(day_rows: list[dict], root: Path, day: str, clock: str, venues: list[str]):
+    """Charge every taker leg of the day's round trips its sweep cost through the top 5 levels."""
+    legs = []                                        # (row index, venue, time, buy?)
+    long_name = {SHORT[v]: v for v in venues}
+    for k, r in enumerate(day_rows):
+        d, D = r["dir"], int(r["hedge_ms"] * 1000)
+        Hv, Qv = long_name[r["hedge"]], long_name[r["quote"]]
+        if r["_th1"] > 0:
+            legs.append((k, Hv, r["_th1"] - D, d == -1))
+        if r["_th2"] > 0:
+            legs.append((k, Hv, r["_th2"] - D, d == 1))
+        if r["_tq"] > 0:
+            legs.append((k, Qv, r["_tq"], d == -1))
+    cost = np.zeros(len(day_rows))
+    short = np.zeros(len(day_rows), bool)
+    miss = np.zeros(len(day_rows), bool)
+    if not legs:
+        return
+    L = pd.DataFrame(legs, columns=["k", "venue", "t", "buy"])
+    L["clip"] = [day_rows[k]["clip"] for k in L.k]
+    for v, g in L.groupby("venue"):
+        bp, bs, ap_, as_ = load_book5_at(root, v, day, clock, g.t.to_numpy(np.int64))
+        unit = CONTRACT_BTC.get(v, 1.0)
+        for (buy, clip), gg in g.assign(_i=np.arange(len(g))).groupby(["buy", "clip"]):
+            ii = gg._i.to_numpy()
+            c, sh, ms = walk_cost(ap_[ii] if buy else bp[ii], as_[ii] if buy else bs[ii], clip / unit, bool(buy))
+            np.add.at(cost, gg.k.to_numpy(), c)
+            short[gg.k.to_numpy()] |= sh
+            miss[gg.k.to_numpy()] |= ms
+    for k, r in enumerate(day_rows):
+        r["depth_cost"] = float(cost[k])
+        r["depth_short"] = bool(short[k])
+        r["depth_missing"] = bool(miss[k])
+        r["net_touch"] = r["net"]
+        r["net"] = r["net"] - cost[k]
+        r["usd"] = r["net"] / 1e4 * r["clip"] * r["px"]
+
+
 def summarize(df: pd.DataFrame, by: list[str], n_days: int) -> pd.DataFrame:
     df = df.assign(_tg=100.0 * (df.outcome == "target"), _to=100.0 * (df.outcome == "timeout"),
                    _tr=100.0 * (df.outcome == "tradeout"), _w=100.0 * (df.net > 0))
     g = df.groupby(by, sort=True)
-    s = pd.DataFrame({
+    cols = {
         "trips": g.size(),
         "target%": g._tg.mean(),
         "timeout%": g._to.mean(),
@@ -351,12 +447,15 @@ def summarize(df: pd.DataFrame, by: list[str], n_days: int) -> pd.DataFrame:
         "hedge_slip": g.slip.mean(),
         "gross": g.gross.mean(),
         "fees": g.fees.mean(),
-        "net": g.net.mean(),
-        "win%": g._w.mean(),
-        "hold_p50_s": g.hold_ms.median() / 1000.0,
-        "sum_net": g.net.sum(),
-    })
+    }
+    if "depth_cost" in df:
+        cols["depth_cost"] = g.depth_cost.mean()
+        cols["short%"] = g.depth_short.mean() * 100.0
+    cols.update({"net": g.net.mean(), "win%": g._w.mean(), "hold_p50_s": g.hold_ms.median() / 1000.0,
+                 "sum_net": g.net.sum()})
+    s = pd.DataFrame(cols)
     s["per_day_net"] = s.sum_net / n_days
+    s["usd/day"] = g.usd.sum() / n_days
     return s
 
 
@@ -372,7 +471,9 @@ def main():
     ap.add_argument("--grids", default="spark,dma")
     ap.add_argument("--maker", help="override maker bps per venue, e.g. binance-futures=-0.5")
     ap.add_argument("--taker", help="override taker bps per venue")
-    ap.add_argument("--clip-btc", type=float, default=0.01)
+    ap.add_argument("--clip-btc", default="0.01", help="order size in BTC; a list runs each, e.g. 0.1,0.5,1")
+    ap.add_argument("--depth", action="store_true",
+                    help="charge every taker leg its sweep through the top 5 levels (needs book_snapshot_5)")
     ap.add_argument("--requote-bps", type=float, default=0.5, help="move the quote only if it is off by more")
     ap.add_argument("--hold-s", type=float, default=300.0, help="exit as taker after this")
     ap.add_argument("--min-profit", type=float, default=0.0, help="bps above round-trip fees for the exit quote")
@@ -390,6 +491,7 @@ def main():
     thetas = [float(x) for x in args.thetas.split(",")]
     lats = [float(x) for x in args.latencies_ms.split(",")]
     hms = [float(x) for x in args.hedge_ms.split(",")]
+    clips = [float(x) for x in args.clip_btc.split(",")]
     grids = {}
     for gname in [g.strip() for g in args.grids.split(",") if g.strip()]:
         mk, tk = GRIDS[gname]
@@ -405,8 +507,9 @@ def main():
     for gname, (mk, tk) in grids.items():
         print(f"grid {gname:5s}: " + ", ".join(f"{SHORT[v]} mk {mk[v]:+.2f} / tk {tk[v]:.2f}" for v in venues)
               + ("   (maker ASSUMED 0)" if gname == "dma" and not args.maker else ""))
-    print(f"thetas={thetas}  latencies_ms={lats}  hedge_ms={hms}  clip={args.clip_btc} BTC  requote={args.requote_bps} bps  "
-          f"hold={args.hold_s:g}s  gap trade-out={'off' if args.gap_bps <= 0 else f'{args.gap_bps:g} bps'}")
+    print(f"thetas={thetas}  latencies_ms={lats}  hedge_ms={hms}  clips={clips} BTC  requote={args.requote_bps} bps  "
+          f"hold={args.hold_s:g}s  gap trade-out={'off' if args.gap_bps <= 0 else f'{args.gap_bps:g} bps'}  "
+          f"taker legs: {'swept through 5 levels' if args.depth else 'at the touch'}")
 
     rows = []
     msgs = []
@@ -421,6 +524,7 @@ def main():
             continue
         for v in venues:
             print(f"  {SHORT[v]}: {len(quotes[v]):>11,} quotes  {len(trades[v]):>10,} trades")
+        day_start = len(rows)
         for (Q, H), hm in itertools.product(itertools.permutations(venues, 2), hms):
             A = align_pair(quotes[Q], quotes[H], int(hm * 1000))
             t = A["t"]
@@ -431,30 +535,43 @@ def main():
             tp = tr.price.to_numpy(np.float64)
             tsz = tr.amount.to_numpy(np.float64)
             tside = np.where(tr.side.to_numpy() == "buy", 1, -1).astype(np.int8)
-            clip = args.clip_btc / CONTRACT_BTC.get(Q, 1.0)
-            for (gname, (mk, tk)), th_, L, d in itertools.product(grids.items(), thetas, lats, (1, -1)):
+            for (gname, (mk, tk)), th_, L, d, cb in itertools.product(grids.items(), thetas, lats, (1, -1), clips):
                 g_exit = 2.0 * (mk[Q] + tk[H]) + args.min_profit
                 buf = np.zeros((200_000, NCOL))
                 n, nmsg, nfill = run_maker(t, A["qb"], A["qa"], A["qbs"], A["qas"], A["hb"], A["ha"], mu, ok,
                                            tt, tp, tsz, tside,
-                                           d, th_, int(L * 1000), int(2 * hm * 1000), TICK[Q], clip, args.requote_bps,
+                                           d, th_, int(L * 1000), int(2 * hm * 1000), TICK[Q],
+                                           cb / CONTRACT_BTC.get(Q, 1.0), args.requote_bps,
                                            int(args.hold_s * 1e6), args.gap_bps, g_exit,
                                            mk[Q], tk[Q], tk[H], buf)
                 lab = f"{'buy' if d == 1 else 'sell'} {SHORT[Q]}(mk) / {SHORT[H]}(tk)"
-                msgs.append({"grid": gname, "theta": th_, "latency_ms": L, "hedge_ms": hm, "day": day, "pair": lab,
-                             "msgs": nmsg, "fills": nfill})
-                for r in buf[:n]:
-                    rows.append({"day": day, "grid": gname, "theta": th_, "latency_ms": L, "hedge_ms": hm, "pair": lab,
-                                 "quote": SHORT[Q], "hedge": SHORT[H], "dir": d,
+                msgs.append({"grid": gname, "theta": th_, "latency_ms": L, "hedge_ms": hm, "clip": cb, "day": day,
+                             "pair": lab, "msgs": nmsg, "fills": nfill})
+                fi = np.clip(np.searchsorted(t, buf[:n, C_TF].astype(np.int64), side="right") - 1, 0, len(t) - 1)
+                pxs = 0.5 * (A["qb"][fi] + A["qa"][fi])
+                for r, px in zip(buf[:n], pxs):
+                    rows.append({"day": day, "grid": gname, "theta": th_, "latency_ms": L, "hedge_ms": hm, "clip": cb,
+                                 "pair": lab, "quote": SHORT[Q], "hedge": SHORT[H], "dir": d,
                                  "fill_ts": int(r[C_TF]), "outcome": OUTCOMES[int(r[C_CODE])],
                                  "gross": r[C_GROSS], "fees": r[C_FEES], "net": r[C_NET],
                                  "slip": r[C_SLIP], "mk1s": r[C_MK1S], "hold_ms": r[C_HOLD],
-                                 "entry_dev": r[C_DEV], "exit_wait_ms": r[C_EXITWAIT]})
+                                 "entry_dev": r[C_DEV], "exit_wait_ms": r[C_EXITWAIT], "px": float(px),
+                                 "usd": r[C_NET] / 1e4 * cb * float(px),
+                                 "_th1": int(r[C_TH1]), "_th2": int(r[C_TH2]), "_tq": int(r[C_TQ])})
+            del A, t, mu, ok
+        if args.depth and len(rows) > day_start:
+            t1 = time.time()
+            try:
+                add_depth_costs(rows[day_start:], root, day, args.clock, venues)
+            except FileNotFoundError as e:
+                sys.exit(f"--depth needs top-5 snapshots: {e}")
+            print(f"  depth costs from book_snapshot_5 in {time.time() - t1:.0f}s", flush=True)
+        del quotes, trades
         print(f"  simulated in {time.time() - t0:.0f}s; round trips so far: {len(rows):,}", flush=True)
 
     if not rows:
         sys.exit("no round trips (no data, or nothing filled)")
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(rows).drop(columns=["_th1", "_th2", "_tq"])
     M = pd.DataFrame(msgs)
     n_days = df.day.nunique()
     pd.set_option("display.width", 250)
@@ -467,36 +584,39 @@ def main():
     print("  markout1s : Q mid 1 s after our fill vs our price (negative = we were picked off)")
     print("  hedge_slip: hedge price vs H's touch at the moment of our fill (negative = H moved away)")
     print("  fees      : actual fees paid per round trip (rebates included)")
+    if args.depth:
+        print("  depth_cost: extra cost of sweeping the clip through H's (and Q's, on taker exits) top 5 levels;")
+        print("              net already includes it.  short% = trips where 5 levels were not enough")
+    print("  usd/day   : net in USD per day at that clip (all pairs together; one position per pair+direction)")
+    key = ["theta", "latency_ms", "hedge_ms", "clip"]
     for gname in grids:
         sub = df[df.grid == gname]
         if sub.empty:
             continue
         print(f"\n-- grid {gname}: all pairs combined --")
-        key = ["theta", "latency_ms", "hedge_ms"]
         s = summarize(sub, key, n_days)
         mm = M[M.grid == gname].groupby(key)[["msgs", "fills"]].sum() / n_days
         s["msgs/day"] = mm.msgs
         print(s.to_string())
         print(f"\n-- grid {gname}: net bps by day (sum over trips; is it every day or one lucky day?) --")
         print(sub.pivot_table(index=key, columns="day", values="net", aggfunc="sum", fill_value=0.0).to_string())
-    best = None
     for gname in grids:
         sub = df[df.grid == gname]
         if not sub.empty:
-            s = summarize(sub, ["theta", "latency_ms", "hedge_ms", "pair"], n_days)
+            s = summarize(sub, key + ["pair"], n_days)
             s = s[s.trips >= 5]
             print(f"\n-- grid {gname}: best 12 pair/direction cells (>= 5 round trips) --")
             print(s.sort_values("per_day_net", ascending=False).head(12).to_string())
-            if best is None:
-                best = s
     df.to_csv(out_dir / "maker_trips.csv", index=False)
     M.to_csv(out_dir / "maker_msgs.csv", index=False)
-    summarize(df, ["grid", "theta", "latency_ms", "hedge_ms", "pair"], n_days).to_csv(out_dir / "maker_summary.csv")
+    summarize(df, ["grid"] + key + ["pair"], n_days).to_csv(out_dir / "maker_summary.csv")
     print(f"\n  per-trip detail: {out_dir / 'maker_trips.csv'}")
     print(f"  summary:         {out_dir / 'maker_summary.csv'}")
-    print("\nNOTES: clip is small and the hedge always fills at the touch; queue position is never better than")
-    print("       the visible size; no fills without a trade print. A single cell with few trips is noise --")
-    print("       look at the combined rows and at markout1s (adverse selection) first.")
+    print("\nNOTES: queue position is never better than the visible size; no fills without a trade print;")
+    print("       " + ("taker legs pay the sweep through 5 levels." if args.depth else
+                       "taker legs fill at the touch (use --depth for size).")
+          + " A single cell with few trips is noise --")
+    print("       look at the combined rows, the per-day table and markout1s (adverse selection) first.")
 
 
 if __name__ == "__main__":
