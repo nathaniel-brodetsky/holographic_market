@@ -46,8 +46,16 @@ def run_replay(args, console=None, hold_end_s: float | None = None) -> int:
     lats = [float(x) for x in args.latencies.split(",")]
     print(f"loading {args.day} from {args.data} …", file=sys.stderr, flush=True)
     bt = {v.strip() for v in getattr(args, "book_ticker", "").split(",") if v.strip()}
-    feed = TardisDay(args.data, VENUES, args.day, args.clock, book_ticker=bt)
     at_us = parse_at(args.day, args.at)
+    window = None
+    if at_us and getattr(args, "fast_start", False):
+        # short replay: load only warm-up + the segment (+ exits), not the whole day
+        lo = at_us - int((args.warmup_s + 660) * 1e6)
+        hi = (at_us + int((args.duration_s + args.timeout_s + 60) * 1e6)) if getattr(args, "duration_s", None) else None
+        window = (lo, hi if hi is not None else 2**62)
+    feed = TardisDay(args.data, VENUES, args.day, args.clock, book_ticker=bt, window=window)
+    if feed.n_rows == 0:
+        raise SystemExit(f"no quotes for {args.day} around {args.at} UTC in {args.data}")
     start_row, src_note = 0, ""
     if at_us and getattr(args, "fast_start", False):
         # warm-start: begin warmup + 10 min before --at instead of at midnight (EWMA half-life
