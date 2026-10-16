@@ -76,6 +76,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -113,6 +114,14 @@ public:
                                                         Side side,
                                                         double price,
                                                         double qty) = 0;
+
+    // Limit order with timeInForce=IOC: fills what it can at `price` or
+    // better, the rest expires immediately. Used for collared hedges.
+    virtual asio::awaitable<void> send_limit_ioc(std::string_view client_order_id,
+                                                  std::string_view symbol,
+                                                  Side side,
+                                                  double price,
+                                                  double qty) = 0;
 
     virtual asio::awaitable<void> send_market(std::string_view client_order_id,
                                                std::string_view symbol,
@@ -233,6 +242,15 @@ public:
         : exec_(exec), oms_(oms), gateway_(gateway), max_open_orders_(max_open_orders),
           wal_(std::move(wal_path)) {
         oms_.set_update_callback([this](const OrderRecord& rec) { dispatch_update(rec); });
+        if (const char* env = std::getenv("HOLO_HEDGE_COLLAR_BPS")) {
+            try { hedge_collar_bps_ = std::stod(env); } catch (...) {}
+        }
+        std::cerr << "[ExecutionEngine] hedge mode: "
+                  << (hedge_collar_bps_ > 0.0
+                          ? "IOC limit, collar " + std::to_string(hedge_collar_bps_) +
+                                " bps (widens per retry, max " + std::to_string(kMaxHedgeAttempts) + " attempts)"
+                          : std::string("MARKET (legacy; HOLO_HEDGE_COLLAR_BPS=0)"))
+                  << "\n";
     }
 
     // -- Circuit breaker ----------------------------------------------------
@@ -618,21 +636,39 @@ private:
         co_return snap ? *snap : OrderRecord{};
     }
 
-    // Registers, sends, and hands off tracking of a MARKET hedge order for
+    // Registers, sends, and hands off tracking of a hedge order for
     // `remaining` units of `leg.symbol`/`leg.side`. No-ops if there's
     // nothing to hedge. See race-condition note (5) for why the hedge
     // must be tracked to completion rather than fire-and-forgotten.
-    asio::awaitable<void> hedge_remaining(const ArbLeg& leg, double remaining) {
+    //
+    // Collared hedge (default): an IOC limit at leg.price +/- collar
+    // (buy: above, sell: below), where leg.price is the touch at signal
+    // time. A plain MARKET order has no price protection: in a thin or
+    // gapping book it can fill arbitrarily far away, which contradicts the
+    // price-collar rule in the Risk Policy. Any unfilled remainder is
+    // retried with the collar widened by one step per attempt; after
+    // kMaxHedgeAttempts the engine halts and flags manual intervention.
+    // HOLO_HEDGE_COLLAR_BPS=0 restores the legacy MARKET hedge.
+    asio::awaitable<void> hedge_remaining(const ArbLeg& leg, double remaining, int attempt = 1) {
         if (remaining <= 1e-12) co_return;
         const std::string hedge_id = next_client_id();
         const Side hedge_side = leg.side;  // hedge in the SAME direction the resting leg
                                             // would have filled, to realize the exposure
                                             // the completed/canceled counterpart opened.
-        oms_.register_new_order(hedge_id, leg.symbol, hedge_side, 0.0, remaining);
+        const bool collared = hedge_collar_bps_ > 0.0 && leg.price > 0.0;
+        const double collar = hedge_collar_bps_ * static_cast<double>(attempt) * 1e-4;
+        const double limit_px = !collared ? 0.0
+                              : (hedge_side == Side::Buy ? leg.price * (1.0 + collar)
+                                                         : leg.price * (1.0 - collar));
+        oms_.register_new_order(hedge_id, leg.symbol, hedge_side, limit_px, remaining);
         auto hedge_chan = get_or_create_waiter(fnv1a64(hedge_id));
-        co_await gateway_.send_market(hedge_id, leg.symbol, hedge_side, remaining);
+        if (collared) {
+            co_await gateway_.send_limit_ioc(hedge_id, leg.symbol, hedge_side, limit_px, remaining);
+        } else {
+            co_await gateway_.send_market(hedge_id, leg.symbol, hedge_side, remaining);
+        }
 
-        asio::co_spawn(exec_, watch_hedge(hedge_id, leg.symbol, hedge_side, hedge_chan),
+        asio::co_spawn(exec_, watch_hedge(hedge_id, leg, hedge_chan, attempt, collared),
                         [this](std::exception_ptr e) { log_exception("watch_hedge", e); });
     }
 
@@ -669,22 +705,37 @@ private:
         }
     }
 
-    asio::awaitable<void> watch_hedge(std::string hedge_id, std::string symbol, Side side,
-                                       std::shared_ptr<Chan> chan) {
+    asio::awaitable<void> watch_hedge(std::string hedge_id, ArbLeg leg,
+                                       std::shared_ptr<Chan> chan, int attempt, bool collared) {
         const uint64_t key = fnv1a64(hedge_id);
         auto rec = co_await wait_for_terminal_or_filled(chan);
         if (rec.filled_qty > 0.0) {
-            apply_fill_pnl(rec, ArbLeg{std::move(symbol), side, rec.filled_qty, rec.avg_fill_price});
-        } else if (rec.status != OrderStatus::Filled) {
-            // A MARKET order that didn't fill at all (e.g. rejected for
-            // insufficient margin) leaves real, unhedged exposure from
-            // the leg that *did* fill. This is a critical operational
-            // condition — surface it loudly rather than swallowing it.
-            std::cerr << "[ExecutionEngine] CRITICAL: hedge order " << hedge_id << " for "
-                      << rec.qty << " " << symbol << " did not fill (status="
-                      << static_cast<int>(rec.status) << "). Manual intervention required.\n";
+            apply_fill_pnl(rec, ArbLeg{leg.symbol, leg.side, rec.filled_qty, rec.avg_fill_price});
         }
+        const double unfilled = rec.qty - rec.filled_qty;
         release_terminal(key);
+        if (unfilled <= 1e-12) co_return;
+
+        if (collared && attempt < kMaxHedgeAttempts) {
+            // IOC remainder expired inside the collar: retry the remainder
+            // with a wider collar. Exposure stays open only for the
+            // round-trip of one more IOC.
+            std::cerr << "[ExecutionEngine] hedge " << hedge_id << " left " << unfilled << " "
+                      << leg.symbol << " unfilled inside "
+                      << hedge_collar_bps_ * attempt << " bps collar (status="
+                      << static_cast<int>(rec.status) << ") -- retry " << (attempt + 1)
+                      << "/" << kMaxHedgeAttempts << "\n";
+            co_await hedge_remaining(leg, unfilled, attempt + 1);
+            co_return;
+        }
+        // Unhedged exposure remains from the leg that *did* fill (market
+        // hedge rejected, or collared hedge exhausted its retries). Stop
+        // opening new pairs until a human has looked at it.
+        std::cerr << "[ExecutionEngine] CRITICAL: hedge order " << hedge_id << " left "
+                  << unfilled << " " << leg.symbol << " unfilled (status="
+                  << static_cast<int>(rec.status) << ", attempt " << attempt
+                  << "). Manual intervention required.\n";
+        force_halt("hedge left unhedged exposure");
     }
 
     // Suspends until the given order's channel delivers a terminal update
@@ -846,6 +897,8 @@ private:
     std::atomic<uint64_t> seq_{0};
 
     static constexpr int kMaxConsecutiveRejects = 5;
+    static constexpr int kMaxHedgeAttempts      = 3;
+    double hedge_collar_bps_ = 10.0;   // HOLO_HEDGE_COLLAR_BPS; 0 = legacy MARKET hedge
     std::size_t max_open_orders_;
 
     // FIX (Finding 4, second half -- 2026-09 audit hardening): durable

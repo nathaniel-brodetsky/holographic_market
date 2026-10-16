@@ -163,6 +163,15 @@ public:
         co_return;
     }
 
+    asio::awaitable<void> send_limit_ioc(std::string_view cid, std::string_view sym,
+                                          Side side, double price, double qty) override {
+        const uint64_t id = next_msg_id();
+        track_pending(id, cid);
+        send_msg(build_order_msg(id, cid, sym, side == Side::Buy ? "BUY" : "SELL",
+                                  "LIMIT", qty, price, "IOC"));
+        co_return;
+    }
+
     asio::awaitable<void> send_market(std::string_view cid, std::string_view sym, Side side,
                                        double qty) override {
         const uint64_t id = next_msg_id();
