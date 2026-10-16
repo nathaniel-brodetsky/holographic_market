@@ -54,14 +54,15 @@
     }
   ],
   "closing": {
-    "title": "What four days of clean data say",
+    "title": "What twelve days of clean data say",
     "lines": [
-      "Data: 1 Jul, 1 Aug, 1 Sep, 1 Oct 2026 — BTC perps on Binance, Bybit, OKX (Tardis), exchange clock.",
-      "Taker on both legs: no edge after fees (+3 bp in total over 4 days at 5 ms; negative at 150 ms+).",
-      "Passive quote on one venue + taker hedge on the other (SPARK model), 10 bp trigger, 20 ms between venues:",
-      "  +2.0 bp per round trip at DMA taker fees (positive 4 days of 4), +0.7 bp at a 3.0 bp taker fee.",
-      "Statistically significant (t ≈ 5 on merged events), but small: size and live behaviour are not proven yet.",
-      "Next: BTS fee rates and server placement, more days, then a live shadow run through the SPARK bridge."
+      "Data: first of each month, Nov 2025 – Oct 2026 — BTC perps on Binance, Bybit, OKX (Tardis), exchange clock.",
+      "Parameters fixed on 4 days; the other 8 days are out of sample.",
+      "Taker on both legs: no edge after fees.",
+      "Passive quote on one venue + taker hedge on the other (SPARK model), 20 ms between venues, 5-level book sweep:",
+      "  12 bp trigger, DMA taker fees: +1.7 bp per round trip, positive on every day with trades, ~$300–580/day at 0.5–1 BTC.",
+      "  Same at a 3.0 bp taker fee (SPARK grid): +0.3–0.5 bp, 4 losing days of 11. Fees decide whether this is a business.",
+      "Next: BTS fee rates and server placement, then a live shadow run through the SPARK bridge."
     ]
   }
 }
