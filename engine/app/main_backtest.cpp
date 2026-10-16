@@ -5,6 +5,7 @@
 #include <net/csv_replay.hpp>
 #include <net/signal_router.hpp>
 #include <net/symbols.hpp>
+#include <app/markout_tracker.hpp>
 
 #include <chrono>
 #include <cmath>
@@ -151,25 +152,27 @@ struct PnlTracker {
     // failing loudly. See holographic_market_AUDIT.md §10.5.
     EwmaPair baselines[holo::net::k_feed_n_instruments * holo::net::k_feed_n_instruments]{};
 
-    void record(
+    // Returns the trade direction (+1/-1) if the signal was executed, 0.0F
+    // otherwise, so the caller can hand executed signals to MarkoutTracker.
+    float record(
         const RoutedEdge               &edge,
         float                           mid_src,
         float                           mid_dst,
         float                           spread_price,
         const holo::cuda::SignalRecord  &sig) noexcept
     {
-        if (mid_src <= 0.0F || mid_dst <= 0.0F) { ++rejected_mid_invalid; return; }
+        if (mid_src <= 0.0F || mid_dst <= 0.0F) { ++rejected_mid_invalid; return 0.0F; }
 
         const std::size_t src = static_cast<std::size_t>(edge.src_instrument);
         const std::size_t dst = static_cast<std::size_t>(edge.dst_instrument);
-        if (src >= holo::net::k_feed_n_instruments || dst >= holo::net::k_feed_n_instruments) { ++rejected_index_oob; return; }
+        if (src >= holo::net::k_feed_n_instruments || dst >= holo::net::k_feed_n_instruments) { ++rejected_index_oob; return 0.0F; }
 
         const double log_ratio = std::log(static_cast<double>(mid_dst)
                                         / static_cast<double>(mid_src));
         EwmaPair &bl = baselines[src * holo::net::k_feed_n_instruments + dst];
         const double z_score = bl.update(log_ratio);
 
-        if (!bl.warm) { ++rejected_not_warm; return; }
+        if (!bl.warm) { ++rejected_not_warm; return 0.0F; }
 
         const float signal_strength = std::tanh(edge.harmonic_flow);
         const float sigma_bps   = bl.sigma_bps();
@@ -182,7 +185,7 @@ struct PnlTracker {
         const float spread_bps = (spread_price / mid_src) * 1e4F;
 
         if (gross_ret <= spread_bps || std::abs(z_f) < 0.5F) {
-            ++filtered; return;
+            ++filtered; return 0.0F;
         }
 
         const float net_ret = direction * (gross_ret - spread_bps);
@@ -205,11 +208,16 @@ struct PnlTracker {
             .spread_bps         = spread_bps,
         });
         prev_signal_ts_ns = sig.timestamp_ns;
+        return direction;
     }
 
     void print_report(double elapsed_s) const noexcept {
         std::puts("\n══════════════════════════════════════════════");
-        std::puts("  BACKTEST REPORT (NET OF SPREAD COSTS)");
+        // NOTE: these figures score the signal formula at the signal instant
+        // (no future price is involved). They are NOT trading performance --
+        // see the MARK-OUT REPORT below for forward-price, cost-inclusive
+        // results. Kept for continuity with earlier runs.
+        std::puts("  FORMULA SCORE (signal-time formula, NOT trading PnL)");
         std::puts("══════════════════════════════════════════════");
         if (n == 0U) {
             std::printf("  No signals passed filter. Filtered: %llu\n",
@@ -270,6 +278,15 @@ int main(int argc, char **argv) {
 
     SignalRouter             router{holo::net::k_feed_n_instruments};
     PnlTracker               pnl;
+    MarkoutTracker           markout{MarkoutTracker::config_from_env()};
+    std::uint64_t            now_ns = 0U;   // replay clock = last applied update
+    {
+        const auto &mc = markout.config();
+        std::fprintf(stderr, "[CONFIG] markout horizons(ms) =");
+        for (auto h : mc.horizons_ns) std::fprintf(stderr, " %.0f", static_cast<double>(h) / 1e6);
+        std::fprintf(stderr, " | entry delay = %.0f ms | fee = %.2f bps/fill\n",
+                     static_cast<double>(mc.entry_delay_ns) / 1e6, mc.fee_bps_per_fill);
+    }
     SignalRouter::TopKBuffer top_edges{};
 
     const auto t_start = std::chrono::steady_clock::now();
@@ -365,12 +382,14 @@ int main(int argc, char **argv) {
 
                 for (std::size_t r = 0U; r < n_routed; ++r) {
                     const auto &re = top_edges[r];
-                    pnl.record(
+                    const float dir = pnl.record(
                         re,
                         lob_soa.mid_price(re.src_instrument),
                         lob_soa.mid_price(re.dst_instrument),
                         lob_soa.spread(re.src_instrument),
                         sig);
+                    markout.open(static_cast<int>(re.src_instrument),
+                                 static_cast<int>(re.dst_instrument), dir, now_ns);
                 }
             }
         }
@@ -379,6 +398,8 @@ int main(int argc, char **argv) {
     while (!replay.finished() || !ring.empty()) {
         if (ring.try_pop(u)) {
             lob_soa.apply(u);
+            now_ns = u.timestamp_ns;
+            markout.on_update(lob_soa, now_ns);
             ++local_count;
             if (local_count % k_gpu_batch == 0U)
                 process_signal();
@@ -397,6 +418,7 @@ int main(int argc, char **argv) {
             std::chrono::steady_clock::now() - t_start).count();
 
     pnl.print_report(elapsed);
+    markout.print_report();
     const auto &rm = replay.metrics();
     std::printf("  Rows read        : %llu\n", static_cast<unsigned long long>(rm.rows_read.load()));
     std::printf("  Updates dropped  : %llu\n", static_cast<unsigned long long>(rm.updates_dropped.load()));
@@ -435,5 +457,6 @@ int main(int argc, char **argv) {
                 static_cast<unsigned long long>(pnl.rejected_not_warm));
 
     pnl.flush_csv(cli.out_dir);
+    markout.flush_csv(cli.out_dir);
     return 0;
 }
