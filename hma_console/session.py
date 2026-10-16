@@ -37,7 +37,7 @@ class ProfileStats:
 class Session:
     def __init__(self, engine: Engine, profiles: list[Profile], fee_names: list[str],
                  latencies: list[float], theta: float, clip_btc: float, mode: str, source: str,
-                 out_dir: str | Path | None, log_lines: int = 200):
+                 out_dir: str | Path | None, log_lines: int = 200, bridge=None):
         self.engine = engine
         self.profiles = profiles
         self.fee_names = fee_names
@@ -51,6 +51,8 @@ class Session:
         self.log: deque = deque(maxlen=log_lines)     # (t, kind, text, style)
         self.n_narrated = 0
         self._last_gated: dict = {}
+        self.bridge = bridge                  # hma_console.bridge.Bridge or None
+        self._published: set = set()
         self.stats = {p.name: ProfileStats() for p in profiles}
         self.incident = None          # {"id","t","pair","by_profile":{name: outcome dict}}
         self.incidents = 0
@@ -85,6 +87,8 @@ class Session:
     def on_events(self, events: list[Event]) -> bool:
         """Returns True if a DETECT for the primary profile happened (UI may slow down)."""
         detected = False
+        if self.bridge is not None:
+            self._bridge_reports(self.bridge.tick())
         for e in events:
             if self.jsonl:
                 self.jsonl.write(json.dumps(asdict(e), default=float) + "\n")
@@ -125,7 +129,49 @@ class Session:
             if e.profile == self.primary:
                 self._narrate(e)
                 detected |= e.kind == "DETECT"
+        if self.bridge is not None:
+            for e in events:
+                if e.kind == "DETECT":
+                    self._bridge_publish(e)
         return detected
+
+    # ── SPARK bridge ───────────────────────────────────────────────────────────
+    def _venue_of(self, short: str) -> str:
+        return next(v for v, s in self.engine.short.items() if s == short)
+
+    def _bridge_publish(self, e: Event):
+        key = (e.t, e.pair)                   # one signal per pair per row, whatever the profiles
+        if key in self._published:
+            return
+        self._published.add(key)
+        if len(self._published) > 10000:
+            self._published = {key}
+        d = e.data
+        buy, sell = e.pair.split(">")
+        vb, vs = self._venue_of(buy), self._venue_of(sell)
+        qty = min(d["size_a"] * SIZE_MULT.get(vb, 1.0), d["size_b"] * SIZE_MULT.get(vs, 1.0))
+        fees = next(p for p in self.profiles if p.name == self.primary).fees
+        sid = self.bridge.pub.publish(
+            t_market_ns=e.t * 1000, ttl_ns=self.bridge.ttl_ns, buy_venue=vb, sell_venue=vs,
+            buy_px=d["pa"], sell_px=d["pb"], max_qty_btc=qty, edge_bps=d["edge"], dev_bps=d["dev"],
+            theta_bps=e.theta, norm_bps=d["edge"] - d["dev"], fee_rt_bps=2 * (fees[vb] + fees[vs]),
+            features=d.get("features"), replay=self.bridge.replay, gate_passed=bool(d.get("features")))
+        self.bridge.sent[sid] = (e.t, e.pair)
+        self.bridge.published += 1
+        self.log.append((e.t, "BRIDGE", f"{e.pair:8s} SIGNAL  #{sid} → SPARK   max {qty:.2f} BTC   ttl "
+                                        f"{self.bridge.ttl_ns / 1e6:.0f} ms", "blue"))
+        self.n_narrated += 1
+
+    def _bridge_reports(self, reports: list[dict]):
+        for r in reports:
+            t, pair = self.bridge.sent.get(r["signal_id"], (self.engine.t_last or 0, "?"))
+            ok = r["decision"] in ("ACCEPT_SHADOW", "SENT_LIVE")
+            extra = f"qty {r['qty_btc']:.3f} BTC" if ok else f"reason {r['reason_code']}"
+            self.log.append((t, "SPARK", f"{pair:8s} SPARK   #{r['signal_id']} {r['decision']}   {extra}",
+                             "bold blue" if ok else "magenta"))
+            self.n_narrated += 1
+            if self.jsonl:
+                self.jsonl.write(json.dumps({"kind": "SPARK_REPORT", **r}) + "\n")
 
     def engine_px(self) -> float:
         b, a = self.engine.bid[0], self.engine.ask[0]
@@ -201,11 +247,17 @@ class Session:
             wr = 100 * s.wins / done if done else 0
             lines.append(f"| {name} | {s.signals} | {s.filled} | {s.one_leg} | {s.missed} | {wr:.0f} | "
                          f"{s.net_bps:+.1f} | {s.usd:+,.0f} |")
+        if self.bridge is not None:
+            lines += ["", f"SPARK bridge: {self.bridge.published} signals published; answers: "
+                          + (", ".join(f"{k} {v}" for k, v in sorted(self.bridge.counts.items())) or "none")]
         lines += ["", "Simulated fills on recorded/live quotes; no orders were sent. "
                       "Top-of-book prices; size beyond the touch not modelled."]
         return "\n".join(lines)
 
     def close(self):
+        if self.bridge is not None:
+            self._bridge_reports(self.bridge.rep.poll())
+            self.bridge.close()
         if self.jsonl:
             self.jsonl.close()
             md = self.out_base.with_suffix(".md")

@@ -23,6 +23,15 @@ from .profiles import SHORT, SYMBOL, VENUES, make_profiles
 from .session import Session, hms
 
 
+def _bridge(args, mode):
+    if not getattr(args, "publish", False):
+        return None
+    from .bridge import Bridge
+    b = Bridge(args.bridge_dir, mode=mode, ttl_ms=args.ttl_ms)
+    print(f"[bridge] publishing signals to {b.pub.path} (reports from {b.rep.path})", file=sys.stderr)
+    return b
+
+
 def run_shadow(args) -> int:
     try:
         import websockets  # noqa: F401
@@ -40,7 +49,8 @@ async def _main(args) -> int:
     eng = Engine(VENUES, SHORT, profiles, [args.theta], timeout_s=args.timeout_s,
                  halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=day, stale_ms=args.stale_ms)
     sess = Session(eng, profiles, fee_names, lats, args.theta, args.clip_btc, "shadow",
-                   "live BIN·BYB·OKX", args.out)
+                   "live BIN·BYB·OKX", args.out,
+                   bridge=_bridge(args, "shadow"))
     writer = None if args.no_record else QuoteWriter(args.record_dir, VENUES, SYMBOL)
     stats = FeedStats(len(VENUES))
     queue: asyncio.Queue = asyncio.Queue()

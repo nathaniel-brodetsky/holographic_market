@@ -14,6 +14,15 @@ from .feeds.tardis import TardisDay
 from .profiles import SHORT, VENUES, make_profiles
 from .session import Session, hms
 
+
+def _bridge(args, mode):
+    if not getattr(args, "publish", False):
+        return None
+    from .bridge import Bridge
+    b = Bridge(args.bridge_dir, mode=mode, ttl_ms=args.ttl_ms)
+    print(f"[bridge] publishing signals to {b.pub.path} (reports from {b.rep.path})", file=sys.stderr)
+    return b
+
 FRAME_S = 1 / 15
 SLOWMO_MARKET_S = 3.0
 
@@ -49,7 +58,8 @@ def run_replay(args, console=None, hold_end_s: float | None = None) -> int:
     eng = Engine(VENUES, SHORT, profiles, [args.theta], timeout_s=args.timeout_s,
                  halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day, gate=gate)
     sess = Session(eng, profiles, fee_names, lats, args.theta, args.clip_btc, "replay",
-                   f"{args.day} ({args.clock} clock{src_note})", args.out)
+                   f"{args.day} ({args.clock} clock{src_note})", args.out,
+                   bridge=_bridge(args, "replay"))
     base_speed = math.inf if (args.events_only or args.speed == "max") else float(args.speed)
     until_us = (at_us + int(args.duration_s * 1e6)) if (at_us and getattr(args, "duration_s", None)) else None
 

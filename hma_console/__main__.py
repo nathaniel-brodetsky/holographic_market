@@ -31,6 +31,10 @@ def main(argv=None) -> int:
         p.add_argument("--warmup-s", type=float, default=1800.0)
         p.add_argument("--out", default="~/hma_data/console", help="session logs (JSONL + summary)")
         p.add_argument("--no-ui", action="store_true", help="plain log instead of the screen")
+        p.add_argument("--publish", action="store_true",
+                       help="publish signals to SPARK over the shared-memory contract (bridge/SPEC.md)")
+        p.add_argument("--bridge-dir", default="/dev/shm", help="where the signal/report rings live")
+        p.add_argument("--ttl-ms", type=float, default=50.0, help="signal time-to-live for SPARK")
 
     r = sub.add_parser("replay", help="replay a recorded day")
     r.add_argument("day", help="YYYY-MM-DD")

@@ -156,6 +156,12 @@ def footer(s: Session) -> Panel:
     for fn in s.fee_names:
         u = s.stats[f"{fn}@{L}ms"].usd
         parts.append(f"{fn.upper()} [{'green' if u >= 0 else 'red'}]${u:+,.0f}[/]")
+    if s.bridge is not None:
+        acc = s.bridge.counts.get("ACCEPT_SHADOW", 0) + s.bridge.counts.get("SENT_LIVE", 0)
+        rej = sum(v for k, v in s.bridge.counts.items() if k.startswith("REJECT"))
+        age = s.bridge.rep.heartbeat_age_ms()
+        link = "[red]no SPARK[/]" if age is None else ("[green]SPARK up[/]" if age < 1000 else "[red]SPARK stale[/]")
+        parts.append(f"[blue]bridge[/] {link} sent {s.bridge.published} · acc {acc} · rej {rej}")
     return Panel(Text.from_markup("  │  ".join(parts) + f"\n[dim]{escape(KEYS_HELP)}[/]"), box=box.HEAVY)
 
 

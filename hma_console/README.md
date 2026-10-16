@@ -90,3 +90,15 @@ chosen on other days, scored on the held-out day, measured as **skill** (net bps
 beyond a random subset of the same size) and checked against a **permutation
 null** (`p_family` corrects for trying many rules). Only `p_family ≤ 0.10`,
 repeated on more days, counts as evidence.
+
+## SPARK bridge
+Signals can be published to SPARK (BTS's OMS) over a shared-memory contract —
+see `bridge/SPEC.md`, C++ header `bridge/hma_signal.h`.
+```bash
+cd bridge && make && ./spark_stub            # reference SPARK-side reader (shadow, sends nothing)
+python -m hma_console replay 2026-09-01 --at 13:06:40 --publish     # console publishes signals
+python -m hma_console shadow --publish                              # live
+python tests/test_bridge.py                  # Python writer vs C++ reader, layout + 2-process test
+```
+The console log shows `SIGNAL #id → SPARK` and `SPARK #id <decision>`; the footer
+shows the link state and accept/reject counts.
