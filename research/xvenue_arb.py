@@ -62,8 +62,10 @@ FEE_ASSUMED = {"bitget-futures", "hyperliquid"}
 
 # ── data ─────────────────────────────────────────────────────────────────────
 
-def load_quotes(root: Path, venue: str, day: str, clock: str) -> pd.DataFrame:
-    f = root / venue / "quotes" / f"{day}_{SYMBOL[venue]}.csv.gz"
+def load_quotes(root: Path, venue: str, day: str, clock: str, dtype: str = "quotes") -> pd.DataFrame:
+    """dtype: 'quotes' (Tardis top of book rebuilt from the L2 stream) or 'book_ticker'
+    (the exchange's native best-bid/offer channel, e.g. Binance bookTicker)."""
+    f = root / venue / dtype / f"{day}_{SYMBOL[venue]}.csv.gz"
     if not f.exists():
         raise FileNotFoundError(f)
     col = "local_timestamp" if clock == "local" else "timestamp"
@@ -87,13 +89,20 @@ class Book:
         t = np.unique(np.concatenate([q.ts.to_numpy() for q in quotes.values()]))
         start = max(q.ts.iloc[0] for q in quotes.values())   # all venues have a quote
         self.t = t[t >= start]
-        self.bid, self.ask = {}, {}
+        self.bid, self.ask, self.qts = {}, {}, {}
         for v, q in quotes.items():
             idx = np.searchsorted(q.ts.to_numpy(), self.t, side="right") - 1
             self.bid[v] = q.bid_price.to_numpy()[idx]
             self.ask[v] = q.ask_price.to_numpy()[idx]
+            self.qts[v] = q.ts.to_numpy()[idx]          # time of the quote in force (for staleness)
         # time each union row stays current (for time-weighted stats)
         self.dt = np.diff(self.t, append=self.t[-1])
+
+    def fresh(self, a: str, b: str, max_age_us: int | None) -> np.ndarray | bool:
+        """True where both venues' quotes are at most max_age_us old (None = no filter)."""
+        if max_age_us is None:
+            return True
+        return ((self.t - self.qts[a]) <= max_age_us) & ((self.t - self.qts[b]) <= max_age_us)
 
     def at(self, ts_us: int) -> int:
         """index of the last row at or before ts_us"""
@@ -124,8 +133,10 @@ def runs(mask: np.ndarray):
     return np.flatnonzero(d == 1), np.flatnonzero(d == -1)
 
 
-def instant_arb(book: Book, a: str, b: str, fees: dict, latencies_ms: list[int]) -> dict:
+def instant_arb(book: Book, a: str, b: str, fees: dict, latencies_ms: list[int],
+                max_age_us: int | None = None) -> dict:
     edge = np.log(book.bid[b] / book.ask[a]) * 1e4
+    fresh = book.fresh(a, b, max_age_us)
     total_time = float(book.t[-1] - book.t[0])
     fe = fees[a] + fees[b]
     out = {"pair": f"buy {SHORT[a]} / sell {SHORT[b]}", "buy": SHORT[a], "sell": SHORT[b],
@@ -133,7 +144,7 @@ def instant_arb(book: Book, a: str, b: str, fees: dict, latencies_ms: list[int])
            "edge_p99": float(np.percentile(edge, 99)), "edge_max": float(edge.max())}
     # gt10bp: fee-independent size of dislocations (comparable across venues whatever their fees)
     for label, hurdle in (("gt0", 0.0), ("gt_entry_fees", fe), ("gt_roundtrip_fees", 2 * fe), ("gt10bp", 10.0)):
-        m = edge > hurdle
+        m = (edge > hurdle) & fresh
         s, e = runs(m)
         t_end = book.t[np.minimum(e, len(book.t) - 1)]
         dur_ms = (t_end - book.t[s]) / 1000.0
@@ -150,12 +161,13 @@ def instant_arb(book: Book, a: str, b: str, fees: dict, latencies_ms: list[int])
 
 def simulate_pair(book: Book, a: str, b: str, fees: dict, theta: float, latency_ms: float,
                   timeout_s: float, min_profit: float, mu: np.ndarray, warmup_s: float,
-                  day: str) -> list[dict]:
+                  day: str, max_age_us: int | None = None) -> list[dict]:
     t = book.t
     bid_a, ask_a, bid_b, ask_b = book.bid[a], book.ask[a], book.bid[b], book.ask[b]
     edge = np.log(bid_b / ask_a) * 1e4
     signal = (edge - mu) >= theta
     signal &= t >= t[0] + int(warmup_s * 1e6)
+    signal &= book.fresh(a, b, max_age_us)          # no signal on a stale quote (frozen feed)
     sig_idx = np.flatnonzero(signal)
     rt_fees = 2.0 * (fees[a] + fees[b])
     lat_us = int(latency_ms * 1000)
@@ -243,6 +255,11 @@ def main():
     ap.add_argument("--warmup-s", type=float, default=1800.0)
     ap.add_argument("--min-profit", type=float, default=0.0, help="bps above round-trip fees to take profit")
     ap.add_argument("--fees", help="override per-fill fees in bps, e.g. bybit=-0.5,okex-swap=-0.5")
+    ap.add_argument("--max-age-ms", type=float,
+                    help="ignore moments where either venue's quote is older than this (frozen feeds)")
+    ap.add_argument("--book-ticker", default="",
+                    help="venues to load from the native book_ticker channel instead of L2-derived quotes, "
+                         "e.g. binance-futures")
     ap.add_argument("--out", default="~/hma_data/results")
     args = ap.parse_args()
 
@@ -252,18 +269,23 @@ def main():
             sys.exit(f"unknown venue {v}; available: {', '.join(SYMBOL)}")
     root = Path(args.data).expanduser()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
+    bt_venues = {v.strip() for v in args.book_ticker.split(",") if v.strip()}
+    max_age_us = None if args.max_age_ms is None else int(args.max_age_ms * 1000)
     fees = parse_fees(args.fees)
     thetas = [float(x) for x in args.thetas.split(",")]
     lats = [float(x) for x in args.latencies_ms.split(",")]
     if args.dates:
         days = [d.strip() for d in args.dates.split(",")]
     else:
-        sets = [{p.name[:10] for p in (root / v / "quotes").glob("*.csv.gz")} for v in VENUES]
+        sets = [{p.name[:10] for p in (root / v / ("book_ticker" if v in bt_venues else "quotes")).glob("*.csv.gz")}
+                for v in VENUES]
         days = sorted(set.intersection(*sets))
     if not days:
         sys.exit(f"no days with quotes for all venues under {root}")
 
     print(f"venues={[SHORT[v] for v in VENUES]}  days={days}  clock={args.clock}")
+    print(f"quote source: " + ", ".join(f"{SHORT[v]} {'book_ticker' if v in bt_venues else 'quotes(L2)'}" for v in VENUES)
+          + f"  |  max quote age: {'off' if max_age_us is None else f'{args.max_age_ms:g} ms'}")
     print("taker fees bps/fill: " + ", ".join(f"{SHORT[v]} {fees[v]:g}{' (ASSUMED)' if v in FEE_ASSUMED else ''}"
                                              for v in VENUES))
     print(f"thetas={thetas}  latencies_ms={lats}  timeout={args.timeout_s}s  "
@@ -273,14 +295,15 @@ def main():
     inst_rows, trades = [], []
     for day in days:
         print(f"\n=== {day}: loading quotes ...", flush=True)
-        quotes = {v: load_quotes(root, v, day, args.clock) for v in VENUES}
+        quotes = {v: load_quotes(root, v, day, args.clock,
+                                 "book_ticker" if v in bt_venues else "quotes") for v in VENUES}
         for v, q in quotes.items():
             spr = ((q.ask_price - q.bid_price) / ((q.ask_price + q.bid_price) / 2) * 1e4)
             print(f"  {SHORT[v]}: {len(q):>9,} quotes, median spread {spr.median():.3f} bps")
         book = Book(quotes)
         print(f"  aligned rows: {len(book.t):,}")
         for a, b in pairs:
-            r = instant_arb(book, a, b, fees, [int(x) for x in lats])
+            r = instant_arb(book, a, b, fees, [int(x) for x in lats], max_age_us)
             r["day"] = day
             inst_rows.append(r)
         mids = {v: (book.bid[v] + book.ask[v]) / 2 for v in VENUES}
@@ -290,7 +313,7 @@ def main():
             for th in thetas:
                 for L in lats:
                     trades += simulate_pair(book, a, b, fees, th, L, args.timeout_s,
-                                            args.min_profit, mu, args.warmup_s, day)
+                                            args.min_profit, mu, args.warmup_s, day, max_age_us)
         print(f"  simulated; trades so far: {len(trades):,}", flush=True)
 
     # ── report part 1

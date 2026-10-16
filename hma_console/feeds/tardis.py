@@ -15,8 +15,8 @@ import pandas as pd
 from ..profiles import SYMBOL
 
 
-def load_venue(root: Path, venue: str, day: str, clock: str) -> pd.DataFrame:
-    f = root / venue / "quotes" / f"{day}_{SYMBOL[venue]}.csv.gz"
+def load_venue(root: Path, venue: str, day: str, clock: str, dtype: str = "quotes") -> pd.DataFrame:
+    f = root / venue / dtype / f"{day}_{SYMBOL[venue]}.csv.gz"
     if not f.exists():
         raise FileNotFoundError(f"{f}  (download: python infra/tardis_free_days.py --dates {day})")
     col = "local_timestamp" if clock == "local" else "timestamp"
@@ -31,12 +31,15 @@ def load_venue(root: Path, venue: str, day: str, clock: str) -> pd.DataFrame:
 
 
 class TardisDay:
-    def __init__(self, root: str | Path, venues: list[str], day: str, clock: str = "local"):
+    def __init__(self, root: str | Path, venues: list[str], day: str, clock: str = "local",
+                 book_ticker: set | None = None):
+        """book_ticker: venues to read from the native book_ticker channel instead of quotes."""
+        book_ticker = book_ticker or set()
         root = Path(root).expanduser()
         self.day = day
         frames = []
         for i, v in enumerate(venues):
-            q = load_venue(root, v, day, clock)
+            q = load_venue(root, v, day, clock, "book_ticker" if v in book_ticker else "quotes")
             frames.append(pd.DataFrame({"ts": q.ts.to_numpy(), "v": np.full(len(q), i, np.int8),
                                         "bid": q.bid_price.to_numpy(), "ask": q.ask_price.to_numpy(),
                                         "bq": q.bid_amount.to_numpy(), "aq": q.ask_amount.to_numpy()}))

@@ -45,7 +45,8 @@ def run_replay(args, console=None, hold_end_s: float | None = None) -> int:
     fee_names = [f.strip() for f in args.fees.split(",")]
     lats = [float(x) for x in args.latencies.split(",")]
     print(f"loading {args.day} from {args.data} …", file=sys.stderr, flush=True)
-    feed = TardisDay(args.data, VENUES, args.day, args.clock)
+    bt = {v.strip() for v in getattr(args, "book_ticker", "").split(",") if v.strip()}
+    feed = TardisDay(args.data, VENUES, args.day, args.clock, book_ticker=bt)
     at_us = parse_at(args.day, args.at)
     start_row, src_note = 0, ""
     if at_us and getattr(args, "fast_start", False):
@@ -53,10 +54,15 @@ def run_replay(args, console=None, hold_end_s: float | None = None) -> int:
         # 5 min -> start-up effect < 1%; trades can differ marginally from a full-day replay)
         start_row = feed.row_at(at_us - int((args.warmup_s + 600) * 1e6))
         src_note = ", warm start"
+    if getattr(args, "stale_ms", None):
+        src_note += f", stale>{args.stale_ms:g}ms paused"
+    if bt:
+        src_note += ", book_ticker"
     profiles = make_profiles(fee_names, lats)
     gate = _make_gate(args) if (args.analytics or args.gate) else None
     eng = Engine(VENUES, SHORT, profiles, [args.theta], timeout_s=args.timeout_s,
-                 halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day, gate=gate)
+                 halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day, gate=gate,
+                 stale_ms=getattr(args, "stale_ms", None))
     sess = Session(eng, profiles, fee_names, lats, args.theta, args.clip_btc, "replay",
                    f"{args.day} ({args.clock} clock{src_note})", args.out,
                    bridge=_bridge(args, "replay"))

@@ -43,6 +43,7 @@ def main():
     ap.add_argument("--timeout-s", type=float, default=60.0)
     ap.add_argument("--halflife-s", type=float, default=300.0)
     ap.add_argument("--warmup-s", type=float, default=1800.0)
+    ap.add_argument("--stale-ms", type=float, help="quote-age filter (research --max-age-ms == engine stale_ms)")
     args = ap.parse_args()
 
     thetas = [float(x) for x in args.thetas.split(",")]
@@ -63,7 +64,8 @@ def main():
         for th in thetas:
             for L in lats:
                 ref += R.simulate_pair(book, a, b, fees, th, L, args.timeout_s, 0.0, mu,
-                                       args.warmup_s, args.day)
+                                       args.warmup_s, args.day,
+                                       None if args.stale_ms is None else int(args.stale_ms * 1000))
     t_ref = time.time() - t0
 
     # ── console engine (streaming) ───────────────────────────────────────────
@@ -71,7 +73,7 @@ def main():
     feed = TardisDay(root, VENUES, args.day, args.clock)
     profiles = [Profile(f"p{int(L)}", fees, L) for L in lats]
     eng = Engine(VENUES, SHORT, profiles, thetas, timeout_s=args.timeout_s,
-                 halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day)
+                 halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day, stale_ms=args.stale_ms)
     for t, ups in feed.rows():
         eng.on_row(t, ups)
     eng.finish()

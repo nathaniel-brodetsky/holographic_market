@@ -47,6 +47,10 @@ def main(argv=None) -> int:
                    help="V3 analytics layer: Hawkes + W2 features at every signal (needs trades + book_snapshot_5)")
     r.add_argument("--gate", help="block signals unless a feature rule holds, e.g. 'w2_askA>=0.4' (implies --analytics)")
     r.add_argument("--duration-s", type=float, help="with --at: stop this many market seconds after --at")
+    r.add_argument("--stale-ms", type=float,
+                   help="pause a venue's pairs while its quote is older than this (frozen-feed guard; off by default)")
+    r.add_argument("--book-ticker", default="",
+                   help="venues to read from the native book_ticker channel, e.g. binance-futures")
     r.add_argument("--fast-start", action="store_true",
                    help="with --at: start warm-up shortly before --at instead of at midnight (faster)")
     common(r)

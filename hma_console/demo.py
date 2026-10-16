@@ -67,7 +67,7 @@ def run_demo(args) -> int:
             events_only=False, analytics=analytics, gate=None, duration_s=seg["duration_s"], fast_start=True,
             theta=args.theta, latencies=args.latencies, fees=args.fees, clip_btc=args.clip_btc,
             timeout_s=args.timeout_s, halflife_s=args.halflife_s, warmup_s=args.warmup_s,
-            out=args.out, no_ui=False)
+            out=args.out, no_ui=False, stale_ms=getattr(args, "stale_ms", None), book_ticker="")
         console.clear()
         run_replay(ns, console=console, hold_end_s=args.hold_s)
     closing = script.get("closing")
