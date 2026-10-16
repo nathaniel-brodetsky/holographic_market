@@ -1,0 +1,52 @@
+{
+  "intro": {
+    "title": "HMA V3 — cross-venue dislocation engine",
+    "lines": [
+      "Same asset (BTC perpetual), three venues: Binance, Bybit, OKX.",
+      "Real recorded top-of-book quotes (Tardis.dev), replayed in market time.",
+      "The engine detects when one venue dislocates from the others, simulates IOC orders on both legs",
+      "after a latency, and settles them on later prices with real per-venue fees.",
+      "SHADOW / SIMULATED FILLS — no orders are sent."
+    ]
+  },
+  "segments": [
+    {
+      "day": "2026-09-01", "at": "13:06:45", "duration_s": 25,
+      "title": "1 Sep 2026, 13:06 UTC — a dislocation with depth behind it",
+      "lines": [
+        "Binance drops below Bybit and OKX for a moment.",
+        "Watch: DETECT → ORDER → FILL → EXIT in the log, and the edge matrix light up.",
+        "The latency panel shows the same event at 5 / 50 / 150 ms."
+      ]
+    },
+    {
+      "day": "2026-07-01", "at": "15:22:58", "duration_s": 15,
+      "title": "1 Jul 2026, 15:23 UTC — real edge, very little size",
+      "lines": [
+        "Same pattern and a similar gap after fees…",
+        "…but watch 'size@touch' in the DETECT line: very little stood at that price.",
+        "Here capacity, not the signal, is the limit."
+      ]
+    },
+    {
+      "day": "2026-07-01", "at": "22:21:15", "duration_s": 50,
+      "title": "1 Jul 2026, 22:21 UTC — a cascade",
+      "lines": [
+        "Repeated dislocations across pairs within a few tens of seconds.",
+        "Compare the latency rows: what a fast route captures, a slow one misses or fills on one leg only.",
+        "This is what the infrastructure in the raise pays for."
+      ]
+    }
+  ],
+  "closing": {
+    "title": "What four days of real data say",
+    "lines": [
+      "Data: 1 Jul, 1 Aug, 1 Sep, 1 Oct 2026 — BTC perps on Binance, Bybit, OKX (Tardis).",
+      "θ = 15 bp, 5 ms latency, BTS fee tier: 27 signals, +1.9 bp per trade after fees (exchange clock: +2.0).",
+      "Retail fee tier or 50–150 ms latency: negative. The edge exists, but only with low fees and colocation.",
+      "Order-book depth caps it: roughly $80–200 per day at 1 BTC clips, upper bound, on these four days.",
+      "Analytics layer: the W2 book-shape filter improves selection out of sample (p = 0.04); Hawkes is borderline.",
+      "Rule fixed on 16 Oct 2026; confirmation on unseen days and in live shadow mode is in progress."
+    ]
+  }
+}

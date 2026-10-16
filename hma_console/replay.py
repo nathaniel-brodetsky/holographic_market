@@ -31,23 +31,31 @@ def parse_at(day: str, at: str | None) -> int | None:
     return day_start_us(day) + int((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1e6)
 
 
-def run_replay(args) -> int:
+def run_replay(args, console=None, hold_end_s: float | None = None) -> int:
+    """hold_end_s: (demo) keep the final frame this long, then return without waiting for 'q'."""
     fee_names = [f.strip() for f in args.fees.split(",")]
     lats = [float(x) for x in args.latencies.split(",")]
     print(f"loading {args.day} from {args.data} …", file=sys.stderr, flush=True)
     feed = TardisDay(args.data, VENUES, args.day, args.clock)
+    at_us = parse_at(args.day, args.at)
+    start_row, src_note = 0, ""
+    if at_us and getattr(args, "fast_start", False):
+        # warm-start: begin warmup + 10 min before --at instead of at midnight (EWMA half-life
+        # 5 min -> start-up effect < 1%; trades can differ marginally from a full-day replay)
+        start_row = feed.row_at(at_us - int((args.warmup_s + 600) * 1e6))
+        src_note = ", warm start"
     profiles = make_profiles(fee_names, lats)
     gate = _make_gate(args) if (args.analytics or args.gate) else None
     eng = Engine(VENUES, SHORT, profiles, [args.theta], timeout_s=args.timeout_s,
                  halflife_s=args.halflife_s, warmup_s=args.warmup_s, day=args.day, gate=gate)
     sess = Session(eng, profiles, fee_names, lats, args.theta, args.clip_btc, "replay",
-                   f"{args.day} ({args.clock} clock)", args.out)
-    at_us = parse_at(args.day, args.at)
+                   f"{args.day} ({args.clock} clock{src_note})", args.out)
     base_speed = math.inf if (args.events_only or args.speed == "max") else float(args.speed)
+    until_us = (at_us + int(args.duration_s * 1e6)) if (at_us and getattr(args, "duration_s", None)) else None
 
     if args.no_ui:
-        return _headless(feed, eng, sess)
-    return _tui(feed, eng, sess, base_speed, at_us, args)
+        return _headless(feed, eng, sess, start_row, until_us)
+    return _tui(feed, eng, sess, base_speed, at_us, args, start_row, until_us, console, hold_end_s)
 
 
 def _make_gate(args):
@@ -86,7 +94,7 @@ def _make_gate(args):
     return gate
 
 
-def _headless(feed, eng, sess) -> int:
+def _headless(feed, eng, sess, start_row=0, until_us=None) -> int:
     printed = 0
 
     def flush():
@@ -97,7 +105,9 @@ def _headless(feed, eng, sess) -> int:
                 print(f"{hms(t_)}  {msg}", flush=True)
             printed = sess.n_narrated
 
-    for t, ups in feed.rows():
+    for t, ups in feed.rows(start_row):
+        if until_us and t > until_us:
+            break
         sess.on_events(eng.on_row(t, ups))
         flush()
     sess.on_events(eng.finish())
@@ -109,13 +119,14 @@ def _headless(feed, eng, sess) -> int:
     return 0
 
 
-def _tui(feed, eng, sess, base_speed, at_us, args) -> int:
+def _tui(feed, eng, sess, base_speed, at_us, args, start_row=0, until_us=None,
+         console=None, hold_end_s=None) -> int:
     from rich.console import Console
     from rich.live import Live
 
     from .ui.tui import KeyReader, render
 
-    console = Console()
+    console = console or Console()
     nv = len(eng.venues)
     state = {"paused": False, "speed": math.inf if at_us else base_speed, "slowmo": False,
              "age_ms": [None] * nv, "rate": [0.0] * nv}
@@ -126,8 +137,9 @@ def _tui(feed, eng, sess, base_speed, at_us, args) -> int:
     skip_to_event = False
     anchor_wall, anchor_mkt = time.time(), None
     last_frame = 0.0
-    rows = feed.rows()
+    rows = feed.rows(start_row)
     done = False
+    done_at = None
 
     def set_speed(sp):
         nonlocal anchor_wall, anchor_mkt
@@ -160,6 +172,8 @@ def _tui(feed, eng, sess, base_speed, at_us, args) -> int:
                 sess.cycle_latency()
 
             now = time.time()
+            if done and hold_end_s is not None and done_at and now - done_at >= hold_end_s:
+                break
             if state["paused"] or done:
                 if now - last_frame >= FRAME_S:
                     draw(live); live.refresh(); last_frame = now
@@ -171,9 +185,12 @@ def _tui(feed, eng, sess, base_speed, at_us, args) -> int:
             while time.time() < budget_end:
                 try:
                     t, ups = next(rows)
+                    if until_us and t > until_us:
+                        raise StopIteration
                 except StopIteration:
                     sess.on_events(eng.finish())
                     done = True
+                    done_at = time.time()
                     break
                 for v, *_ in ups:
                     last_upd[v] = t
@@ -193,7 +210,7 @@ def _tui(feed, eng, sess, base_speed, at_us, args) -> int:
                 if at_us and t >= at_us and state["speed"] == math.inf and not skip_to_event:
                     at_us = None
                     set_speed(base_speed)
-                if detected:
+                if detected and not (at_us and t < at_us):
                     slowmo_until = t + int(SLOWMO_MARKET_S * 1e6)
                     if skip_to_event:
                         skip_to_event = False
@@ -212,7 +229,8 @@ def _tui(feed, eng, sess, base_speed, at_us, args) -> int:
                             break
             draw(live); live.refresh(); last_frame = time.time()
     md = sess.close()
-    console.print(sess.summary_markdown())
-    if md:
-        console.print(f"\nsaved {md} and {md.with_suffix('.jsonl')}")
+    if hold_end_s is None:
+        console.print(sess.summary_markdown())
+        if md:
+            console.print(f"\nsaved {md} and {md.with_suffix('.jsonl')}")
     return 0

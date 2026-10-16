@@ -1,7 +1,7 @@
 # HMA V3 console
 
-Replay (and, from M3, live shadow mode) for the cross-venue dislocation
-engine. Same logic as `research/xvenue_arb.py`, proven trade-for-trade by
+Replay, live shadow mode and a guided investor demo for the cross-venue
+dislocation engine. Same logic as `research/xvenue_arb.py`, proven trade-for-trade by
 `tests/test_parity.py`. **No orders are ever sent.**
 
 ## Setup
@@ -24,6 +24,30 @@ Options: `--theta 15` · `--latencies 5,50,150` · `--fees bts,retail` (or `venu
 
 The first 30 min of a day are EWMA warm-up (no signals); `--at` and
 `--events-only` fast-forward through it.
+
+## Demo (for investors)
+```bash
+python -m hma_console demo                       # intro card → 3 recorded events → closing card
+python -m hma_console demo --card-s 0            # cards wait for space (presenter mode)
+python -m hma_console demo --script my.json      # your own events (copy hma_console/demo_events.json)
+asciinema rec hma_demo.cast -c "python -m hma_console demo"   # record the terminal
+```
+Each segment warm-starts shortly before the event, so the demo needs no
+waiting. The closing card states the four-day results, including where the
+strategy loses (retail fees, slow routes). Edit `demo_events.json` to change
+events or wording.
+
+## Live shadow mode
+```bash
+conda install -c conda-forge websockets -y
+python -m hma_console shadow                     # screen
+python -m hma_console shadow --headless          # log only; run under nohup/tmux for the weekend
+```
+Public WebSockets (Binance bookTicker, Bybit orderbook.1, OKX bbo-tbt), no API
+keys, **no orders**. The first 30 min are warm-up. A venue that stops quoting
+for 2 s (`--stale-ms`) pauses only its own pairs. Live quotes are recorded in
+Tardis format under `~/hma_data/shadow`, so any session can be replayed:
+`python -m hma_console replay <YYYY-MM-DD> --data ~/hma_data/shadow`.
 
 ## Screen
 - **VENUES** — top of book per venue, deviation of each venue's mid from the others.

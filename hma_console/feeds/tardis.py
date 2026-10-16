@@ -55,6 +55,10 @@ class TardisDay:
         self.t_first = int(self.ts[0]) if len(self.ts) else 0
         self.t_last = int(self.ts[-1]) if len(self.ts) else 0
 
+    def row_at(self, t_us: int) -> int:
+        """index of the first row at or after t_us"""
+        return int(np.searchsorted(self.ts[self.starts], t_us, side="left"))
+
     def rows(self, start_row: int = 0):
         ts, v, bid, ask, bq, aq = (self.ts, self.v.tolist(), self.bid.tolist(), self.ask.tolist(),
                                    self.bq.tolist(), self.aq.tolist())

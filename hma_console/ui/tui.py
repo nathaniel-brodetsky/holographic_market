@@ -32,14 +32,20 @@ def _fmt_bp(x: float, digits: int = 1) -> str:
 def header(s: Session, state: dict) -> Panel:
     t = s.engine.t_last
     clock = hms(t) if t else "--:--:--.---"
-    spd = "⏸ PAUSED" if state["paused"] else ("⏩ MAX" if state["speed"] == math.inf
-                                              else f"▶ {state['speed']:g}×")
+    if s.mode == "shadow":
+        spd = "⏸ DISPLAY PAUSED" if state["paused"] else "[bold green]● LIVE[/]"
+    else:
+        spd = "⏸ PAUSED" if state["paused"] else ("⏩ MAX" if state["speed"] == math.inf
+                                                  else f"▶ {state['speed']:g}×")
     if state.get("slowmo"):
         spd += " (slow-mo)"
     warm = ""
     if s.engine.t0 and t and t < s.engine.t0 + s.engine.warmup_us:
         left = (s.engine.t0 + s.engine.warmup_us - t) / 1e6
         warm = f"   [black on yellow] WARM-UP {left / 60:.0f} min [/]"
+    if getattr(s.engine, "stale", False):
+        names = [s.engine.short[v] for i, v in enumerate(s.engine.venues) if s.engine.stale_v[i]]
+        warm += f"   [white on red] STALE FEED {'/'.join(names)} · its pairs paused [/]"
     txt = Text.from_markup(
         f"[bold]HMA V3 CONSOLE[/]   [bold cyan]{s.mode.upper()}[/]  {escape(s.source)}   "
         f"[bold white]{clock} UTC[/]   [bold]{spd}[/]{warm}\n"

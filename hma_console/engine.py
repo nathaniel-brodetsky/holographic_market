@@ -78,7 +78,7 @@ class Engine:
     def __init__(self, venues: list[str], short: dict, profiles: list[Profile],
                  thetas: list[float], timeout_s: float = 60.0, halflife_s: float = 300.0,
                  warmup_s: float = 1800.0, min_profit: float = 0.0, grid_ms: int = 100,
-                 day: str = "", gate=None):
+                 day: str = "", gate=None, stale_ms: float | None = None):
         """gate: optional callable(t, buy_idx, sell_idx) -> (passed: bool, features: dict).
         Called once per (row, pair) when a signal fires; a rejected signal is logged as
         GATED and the simulator stays idle. gate=None reproduces research exactly."""
@@ -116,6 +116,12 @@ class Engine:
         self.gate = gate
         self._gate_cache: dict = {}
         self.gated = 0
+        # live safety: no NEW signals while any venue's last quote is older than this
+        # (a frozen feed would otherwise look like a dislocation). None = off (replay parity).
+        self.stale_us = None if stale_ms is None else int(stale_ms * 1000)
+        self.last_upd = [0] * self.n
+        self.stale_v = [False] * self.n       # per venue
+        self.stale = False                    # any venue stale (for display)
         self.active = 0                       # sims not idle
         self.min_theta = min(thetas)
 
@@ -138,6 +144,7 @@ class Engine:
         for v, b, a, bq, aq in updates:
             self.bid[v], self.ask[v], self.bq[v], self.aq[v] = b, a, bq, aq
             self.have[v] = True
+            self.last_upd[v] = t
         if self.t0 is None:
             if not all(self.have):
                 return ev
@@ -149,12 +156,16 @@ class Engine:
         self.rows += 1
         self._edges = None                    # computed lazily, once per row
         self._gate_cache = {}
+        if self.stale_us is not None:
+            self.stale_v = [t - lu > self.stale_us for lu in self.last_upd]
+            self.stale = any(self.stale_v)
         if self.active == 0:
             # fast path: nothing pending/open -- only a new signal could change state
             if t < self.t0 + self.warmup_us:
                 return ev
             e = self.edges()
-            if all(e[p] - self.mu[p] < self.min_theta for p in self.pairs):
+            if all(e[p] - self.mu[p] < self.min_theta or self.stale_v[p[0]] or self.stale_v[p[1]]
+                   for p in self.pairs):
                 return ev
         for s in self.sims:
             self._step(s, t, ev)
@@ -212,7 +223,8 @@ class Engine:
                     return
             else:
                 self._exit(s, s.last_t, s.last_mark, "timeout", ev)
-        if s.state == "idle" and t > s.cursor and t >= self.t0 + self.warmup_us:
+        if (s.state == "idle" and not (self.stale_v[s.a] or self.stale_v[s.b])
+                and t > s.cursor and t >= self.t0 + self.warmup_us):
             edge = self._edge(s.a, s.b)
             mu = self.mu[(s.a, s.b)]
             if (edge - mu) >= s.theta:

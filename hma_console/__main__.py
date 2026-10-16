@@ -4,6 +4,8 @@ HMA V3 console.
   python -m hma_console replay 2026-09-01 --at 13:06:40          # jump to an event, 1x
   python -m hma_console replay 2026-07-01 --events-only          # fast-forward, slow-mo on events
   python -m hma_console replay 2026-09-01 --no-ui                # plain log, no screen
+  python -m hma_console demo                                     # guided demo for investors
+  python -m hma_console shadow --headless                        # live shadow mode, no orders
   python -m hma_console parity --day 2026-09-01                  # engine == research, trade for trade
 """
 from __future__ import annotations
@@ -40,10 +42,30 @@ def main(argv=None) -> int:
     r.add_argument("--analytics", action="store_true",
                    help="V3 analytics layer: Hawkes + W2 features at every signal (needs trades + book_snapshot_5)")
     r.add_argument("--gate", help="block signals unless a feature rule holds, e.g. 'w2_askA>=0.4' (implies --analytics)")
+    r.add_argument("--duration-s", type=float, help="with --at: stop this many market seconds after --at")
+    r.add_argument("--fast-start", action="store_true",
+                   help="with --at: start warm-up shortly before --at instead of at midnight (faster)")
     common(r)
+
+    d = sub.add_parser("demo", help="guided demo: title cards + replays of selected events")
+    d.add_argument("--script", help="JSON with intro/segments/closing (default: hma_console/demo_events.json)")
+    d.add_argument("--data", default="~/hma_data/tardis")
+    d.add_argument("--clock", choices=["local", "exchange"], default="local")
+    d.add_argument("--speed", default="1")
+    d.add_argument("--card-s", type=float, default=12.0, help="auto-advance cards after N s (0 = wait for key)")
+    d.add_argument("--hold-s", type=float, default=4.0, help="keep the last frame of each replay N s")
+    d.add_argument("--analytics", dest="analytics", action="store_true", default=None)
+    d.add_argument("--no-analytics", dest="analytics", action="store_false")
+    common(d)
 
     s = sub.add_parser("shadow", help="live shadow mode on exchange websockets (no orders)")
     common(s)
+    s.add_argument("--headless", dest="no_ui", action="store_true", help="same as --no-ui")
+    s.add_argument("--record-dir", default="~/hma_data/shadow",
+                   help="where live quotes are recorded in Tardis format (replayable)")
+    s.add_argument("--no-record", action="store_true")
+    s.add_argument("--stale-ms", type=float, default=2000.0,
+                   help="pause new signals while any venue has not quoted for this long")
 
     sub.add_parser("parity", help="check engine == research/xvenue_arb.py on a day "
                                   "(all further options go to tests/test_parity.py)")
@@ -55,15 +77,18 @@ def main(argv=None) -> int:
         runpy.run_path(str(test), run_name="__main__")
         return 0
     args = ap.parse_args(argv)
+    if args.cmd == "demo":
+        from .demo import run_demo
+        return run_demo(args)
     if args.cmd == "replay":
         from .replay import run_replay
         return run_replay(args)
     if args.cmd == "shadow":
-        try:
-            from .shadow import run_shadow
-        except ImportError:
-            print("shadow mode arrives in milestone M3", file=sys.stderr)
-            return 2
+        import os
+        from .shadow import run_shadow
+        # test hook: HMA_WS_<VENUE> overrides a websocket URL
+        args.ws_urls = {v: os.environ[k] for v, k in (("binance-futures", "HMA_WS_BINANCE"),
+                        ("bybit", "HMA_WS_BYBIT"), ("okex-swap", "HMA_WS_OKX")) if k in os.environ}
         return run_shadow(args)
     return 0
 
