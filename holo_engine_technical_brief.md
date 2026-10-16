@@ -63,7 +63,13 @@ read and thrown away, not processed.
 
 ### 3.2 Corrected throughput (default config, `HOLO_GPU_BATCH=2048`)
 
-Run on 14 days of real Binance L2 tick data (4 instruments: BTC/ETH/SOL/BNB):
+Run on 14 days of Binance USDⓈ-M futures **aggTrades** (4 instruments:
+BTC/ETH/SOL/BNB). Note on the data: this is *not* order-book (L2) data. The
+downloader (`infra/download_binance_aggtrades_v2.py`) synthesises a depth-1
+quote stream from trades (last taker-sell price → bid, last taker-buy price →
+ask, forward-filled), so quotes are frequently locked or crossed and the
+"spread" is not a real spread. The throughput figures below are valid for this
+input format; the quality figures are not decision-grade (see note below).
 
 ```
 Rows read        : 51,164,388
@@ -79,6 +85,33 @@ Terminal PnL     : 5,120.12 bps
 This is genuine end-to-end throughput through the full 6-stage pipeline
 (Hodge decomposition + cuSOLVER SVD + cuML DBSCAN included), not a memcpy
 benchmark.
+
+> **Important — what Sharpe / Win Rate / Terminal PnL measure.** These come from
+> `PnlTracker::record()`, which scores each signal with a formula evaluated at
+> the signal instant (`tanh(flow)·|z|·σ`, signed by `−sign(z)·sign(flow)`, minus
+> spread). No future price enters it, so these numbers describe the formula, not
+> trading performance, and must not be quoted as backtest returns. From branch
+> `audit/v3-honest-backtest` onward the backtest prints them as **FORMULA SCORE**
+> and adds a **MARK-OUT REPORT**: each executed signal is settled as a pair trade
+> on prices *after* the signal (entry delay, horizons 100 ms–5 s), both legs
+> crossing the spread, 4 taker fills charged (`HOLO_FEE_BPS_PER_FILL`, default
+> 1.63 bps). Only mark-out figures on recorded order-book data are
+> performance evidence.
+
+### 3.2a Reference run on a laptop GPU (2026-10-16)
+
+Same code (commit `1b8d61e`), one day (2026-10-14, aggTrades as above), built
+with CUDA 12.9 / GCC 13 in a conda env, RTX 4070 Laptop (CC 8.9, 8 GB),
+i9-13980HX, no cuML (stage VI compiled out):
+
+```
+Rows read        : 3,079,985   Elapsed : 3.67 s
+Throughput       : ~839,000 rows/sec (~1.68M LOB updates/sec)
+GPU calls        : 3,007 (one per 2,048 updates)
+Router suppressed: 0 / 3,008   (thresholds currently filter nothing)
+Last harmonic dims: 0          (K4 is fully triangulated: harmonic space is empty)
+Formula score    : win 50.8 %, per-signal Sharpe 0.020, mean +0.09 bps
+```
 
 ### 3.3 Batch-size sweep — speed vs. signal quality is a real, measured tradeoff
 
