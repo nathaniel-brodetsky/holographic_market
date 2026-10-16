@@ -1,0 +1,63 @@
+"""Historical feed: Tardis.dev `quotes` files (see infra/tardis_free_days.py).
+
+Loads the three venues for one day with exactly the same cleaning as
+research/xvenue_arb.py (drop empty/crossed quotes, keep the last quote per
+timestamp per venue) and yields rows (t, [(venue_idx, bid, ask, bid_sz, ask_sz), ...])
+in time order.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from ..profiles import SYMBOL
+
+
+def load_venue(root: Path, venue: str, day: str, clock: str) -> pd.DataFrame:
+    f = root / venue / "quotes" / f"{day}_{SYMBOL[venue]}.csv.gz"
+    if not f.exists():
+        raise FileNotFoundError(f"{f}  (download: python infra/tardis_free_days.py --dates {day})")
+    col = "local_timestamp" if clock == "local" else "timestamp"
+    df = pd.read_csv(f, usecols=[col, "bid_price", "ask_price", "bid_amount", "ask_amount"],
+                     dtype={col: np.int64, "bid_price": np.float64, "ask_price": np.float64,
+                            "bid_amount": np.float64, "ask_amount": np.float64})
+    df = df.dropna()
+    df = df[(df.bid_price > 0) & (df.ask_price > df.bid_price)]
+    df = df.rename(columns={col: "ts"}).sort_values("ts", kind="stable")
+    df = df.drop_duplicates("ts", keep="last").reset_index(drop=True)
+    return df
+
+
+class TardisDay:
+    def __init__(self, root: str | Path, venues: list[str], day: str, clock: str = "local"):
+        root = Path(root).expanduser()
+        self.day = day
+        frames = []
+        for i, v in enumerate(venues):
+            q = load_venue(root, v, day, clock)
+            frames.append(pd.DataFrame({"ts": q.ts.to_numpy(), "v": np.full(len(q), i, np.int8),
+                                        "bid": q.bid_price.to_numpy(), "ask": q.ask_price.to_numpy(),
+                                        "bq": q.bid_amount.to_numpy(), "aq": q.ask_amount.to_numpy()}))
+        allq = pd.concat(frames, ignore_index=True).sort_values(["ts", "v"], kind="stable")
+        self.ts = allq.ts.to_numpy(np.int64)
+        self.v = allq.v.to_numpy(np.int64)
+        self.bid = allq.bid.to_numpy()
+        self.ask = allq.ask.to_numpy()
+        self.bq = allq.bq.to_numpy()
+        self.aq = allq.aq.to_numpy()
+        # row boundaries: positions where ts changes
+        self.starts = np.flatnonzero(np.r_[True, self.ts[1:] != self.ts[:-1]])
+        self.ends = np.r_[self.starts[1:], len(self.ts)]
+        self.n_quotes = len(self.ts)
+        self.n_rows = len(self.starts)
+        self.t_first = int(self.ts[0]) if len(self.ts) else 0
+        self.t_last = int(self.ts[-1]) if len(self.ts) else 0
+
+    def rows(self, start_row: int = 0):
+        ts, v, bid, ask, bq, aq = (self.ts, self.v.tolist(), self.bid.tolist(), self.ask.tolist(),
+                                   self.bq.tolist(), self.aq.tolist())
+        tsl = ts.tolist()
+        for s, e in zip(self.starts[start_row:].tolist(), self.ends[start_row:].tolist()):
+            yield tsl[s], [(v[k], bid[k], ask[k], bq[k], aq[k]) for k in range(s, e)]
