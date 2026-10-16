@@ -49,7 +49,14 @@ VENUES = {
     "binance-futures": lambda s: f"{s}USDT",
     "bybit":           lambda s: f"{s}USDT",
     "okex-swap":       lambda s: f"{s}-USDT-SWAP",
+    # wider universe (opt-in via --venues)
+    "gate-io-futures":      lambda s: f"{s}_USDT",                         # USDT perpetual
+    "huobi-dm-linear-swap": lambda s: f"{s}-USDT",                         # HTX USDT-M swap
+    "bitget-futures":       lambda s: f"{s}USDT",                          # USDT perpetual
+    "bitmex":               lambda s: "XBTUSD" if s == "BTC" else f"{s}USD",  # inverse; Tardis data ends 2026-09-22
+    "hyperliquid":          lambda s: s,                                   # USDC-settled perpetual
 }
+DEFAULT_VENUES = ["binance-futures", "bybit", "okex-swap"]
 
 
 def free_days(months: int, today: date) -> list[date]:
@@ -159,7 +166,8 @@ def check(root: Path, max_rows: int):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--symbols", default="BTC", help="base assets, e.g. BTC,ETH")
-    ap.add_argument("--venues", default=",".join(VENUES))
+    ap.add_argument("--venues", default=",".join(DEFAULT_VENUES),
+                    help=f"comma list; available: {', '.join(VENUES)}")
     ap.add_argument("--types", default="quotes,trades")
     ap.add_argument("--months", type=int, default=4, help="number of free first-of-month days")
     ap.add_argument("--dates", help="explicit YYYY-MM-DD list (non-1st days need TARDIS_API_KEY)")

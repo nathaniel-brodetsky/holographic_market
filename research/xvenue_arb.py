@@ -46,11 +46,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-VENUES = ["binance-futures", "bybit", "okex-swap"]
-SYMBOL = {"binance-futures": "BTCUSDT", "bybit": "BTCUSDT", "okex-swap": "BTC-USDT-SWAP"}
-SHORT = {"binance-futures": "BIN", "bybit": "BYB", "okex-swap": "OKX"}
+VENUES = ["binance-futures", "bybit", "okex-swap"]          # default set; --venues selects others
+SYMBOL = {"binance-futures": "BTCUSDT", "bybit": "BTCUSDT", "okex-swap": "BTC-USDT-SWAP",
+          "gate-io-futures": "BTC_USDT", "huobi-dm-linear-swap": "BTC-USDT", "bitget-futures": "BTCUSDT",
+          "bitmex": "XBTUSD", "hyperliquid": "BTC"}
+SHORT = {"binance-futures": "BIN", "bybit": "BYB", "okex-swap": "OKX", "gate-io-futures": "GATE",
+         "huobi-dm-linear-swap": "HTX", "bitget-futures": "BITG", "bitmex": "BMEX", "hyperliquid": "HL"}
 # Futures TAKER fees per fill, bps -- ALPHAWORX_DMA_FEES_1.0.1.xlsx
-TAKER_BPS = {"binance-futures": 1.76, "bybit": 2.40, "okex-swap": 1.50}
+TAKER_BPS = {"binance-futures": 1.76, "bybit": 2.40, "okex-swap": 1.50,
+             "gate-io-futures": 1.80, "huobi-dm-linear-swap": 2.70, "bitmex": 2.70,
+             # NOT in the DMA sheet -- assumed public entry-tier taker fees, override with --fees
+             "bitget-futures": 6.00, "hyperliquid": 4.50}
+FEE_ASSUMED = {"bitget-futures", "hyperliquid"}
 
 
 # ── data ─────────────────────────────────────────────────────────────────────
@@ -121,9 +128,11 @@ def instant_arb(book: Book, a: str, b: str, fees: dict, latencies_ms: list[int])
     edge = np.log(book.bid[b] / book.ask[a]) * 1e4
     total_time = float(book.t[-1] - book.t[0])
     fe = fees[a] + fees[b]
-    out = {"pair": f"buy {SHORT[a]} / sell {SHORT[b]}", "edge_p50": float(np.median(edge)),
+    out = {"pair": f"buy {SHORT[a]} / sell {SHORT[b]}", "buy": SHORT[a], "sell": SHORT[b],
+           "edge_p50": float(np.median(edge)),
            "edge_p99": float(np.percentile(edge, 99)), "edge_max": float(edge.max())}
-    for label, hurdle in (("gt0", 0.0), ("gt_entry_fees", fe), ("gt_roundtrip_fees", 2 * fe)):
+    # gt10bp: fee-independent size of dislocations (comparable across venues whatever their fees)
+    for label, hurdle in (("gt0", 0.0), ("gt_entry_fees", fe), ("gt_roundtrip_fees", 2 * fe), ("gt10bp", 10.0)):
         m = edge > hurdle
         s, e = runs(m)
         t_end = book.t[np.minimum(e, len(book.t) - 1)]
@@ -220,9 +229,12 @@ def parse_fees(s: str | None) -> dict:
 
 
 def main():
+    global VENUES
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="~/hma_data/tardis")
-    ap.add_argument("--dates", help="comma list YYYY-MM-DD (default: every day with all 3 venues)")
+    ap.add_argument("--venues", default=",".join(VENUES),
+                    help=f"comma list (default: the three majors); available: {', '.join(SYMBOL)}")
+    ap.add_argument("--dates", help="comma list YYYY-MM-DD (default: every day with all selected venues)")
     ap.add_argument("--clock", choices=["local", "exchange"], default="local")
     ap.add_argument("--thetas", default="1,2,3,5,8")
     ap.add_argument("--latencies-ms", default="5,50")
@@ -234,6 +246,10 @@ def main():
     ap.add_argument("--out", default="~/hma_data/results")
     args = ap.parse_args()
 
+    VENUES = [v.strip() for v in args.venues.split(",") if v.strip()]
+    for v in VENUES:
+        if v not in SYMBOL:
+            sys.exit(f"unknown venue {v}; available: {', '.join(SYMBOL)}")
     root = Path(args.data).expanduser()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
     fees = parse_fees(args.fees)
@@ -247,7 +263,9 @@ def main():
     if not days:
         sys.exit(f"no days with quotes for all venues under {root}")
 
-    print(f"days={days}  clock={args.clock}  taker fees bps/fill={fees}")
+    print(f"venues={[SHORT[v] for v in VENUES]}  days={days}  clock={args.clock}")
+    print("taker fees bps/fill: " + ", ".join(f"{SHORT[v]} {fees[v]:g}{' (ASSUMED)' if v in FEE_ASSUMED else ''}"
+                                             for v in VENUES))
     print(f"thetas={thetas}  latencies_ms={lats}  timeout={args.timeout_s}s  "
           f"basis halflife={args.halflife_s}s  warmup={args.warmup_s}s")
 
@@ -289,6 +307,27 @@ def main():
         print(summ1.to_string())
     print("  *_time_pct: share of time the condition holds;  *_episodes: count over all days;")
     print("  dur_p50: median episode length;  _ge_Lms: episodes lasting at least L ms (capturable at that latency)")
+
+    # per-venue view, fee-independent: how often / how long is this venue >= 10 bp off another one?
+    if len(VENUES) > 3:
+        rows_v = []
+        for v in VENUES:
+            sv = SHORT[v]
+            cheap = inst[inst.buy == sv]
+            rich = inst[inst.sell == sv]
+            both = pd.concat([cheap, rich])
+            rows_v.append({"venue": sv, "fee_bp": fees[v],
+                           "≥10bp episodes (cheap side)": int(cheap.gt10bp_episodes.sum()),
+                           "≥10bp episodes (rich side)": int(rich.gt10bp_episodes.sum()),
+                           "≥10bp median dur ms": float(both.loc[both.gt10bp_episodes > 0, "gt10bp_dur_p50_ms"].median())
+                           if (both.gt10bp_episodes > 0).any() else 0.0,
+                           "≥10bp lasting ≥50ms": int(both[f"gt10bp_episodes_ge_{int(lats[-1])}ms"].sum())
+                           if f"gt10bp_episodes_ge_{int(lats[-1])}ms" in both else 0,
+                           "> round-trip fees episodes": int(both.gt_roundtrip_fees_episodes.sum())})
+        print("\n-- per venue (each venue vs all others; fee-independent ≥10 bp dislocations) --")
+        with pd.option_context("display.width", 200, "display.float_format", "{:.1f}".format):
+            print(pd.DataFrame(rows_v).sort_values("≥10bp episodes (cheap side)", ascending=False).to_string(index=False))
+        print(f"  last 'lasting' column uses the largest --latencies-ms value ({int(lats[-1])} ms)")
 
     # ── report part 2
     print("\n" + "═" * 100)
