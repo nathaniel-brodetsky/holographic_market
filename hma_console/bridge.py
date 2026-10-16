@@ -7,6 +7,13 @@ from SPARK (or bridge/spark_stub) for reconciliation in the console.
 
 The byte layout here must stay identical to hma_signal.h; tests/test_bridge.py
 checks it against the compiled C++ reader.
+
+Atomicity: fields another process reads concurrently (slot stamps, write_seq,
+heartbeat) are 8-byte aligned and written/read through a numpy uint64/int64
+view, i.e. as single 64-bit stores/loads. struct.pack_into with an explicit
+byte order writes byte by byte, so a concurrent reader could see a torn value
+(a heartbeat seconds off -> false REJECT_STALE). Payload bytes are written with
+struct but are protected by the slot stamp.
 """
 from __future__ import annotations
 
@@ -16,6 +23,8 @@ import os
 import struct
 import time
 from pathlib import Path
+
+import numpy as np
 
 SIGNAL_MAGIC = int.from_bytes(b"HMA_SIG1", "little")
 REPORT_MAGIC = int.from_bytes(b"SPK_REP1", "little")
@@ -57,6 +66,20 @@ class _Mapped:
         finally:
             os.close(fd)
         self.size = size
+        # 64-bit views for single-instruction aligned loads/stores (x86-64 / arm64)
+        self.u64 = np.frombuffer(self.mm, dtype="<u8", count=size // 8)
+        self.i64 = self.u64.view("<i8")
+
+    def store_u64(self, offset: int, value: int):
+        self.u64[offset // 8] = value
+
+    def load_u64(self, offset: int) -> int:
+        return int(self.u64[offset // 8])
+
+    def close(self):
+        del self.u64, self.i64          # release the exported buffer before closing
+        self.mm.flush()
+        self.mm.close()
 
     def header(self):
         return struct.unpack_from(HEADER_FMT, self.mm, 0)
@@ -73,11 +96,11 @@ class SignalPublisher:
         # header without magic first, magic last (readers check magic)
         struct.pack_into(HEADER_FMT, self.m.mm, 0, 0, VERSION, SIGNAL_SIZE, capacity, MODE[mode],
                          0, _now_ns(), 1, 0)
-        struct.pack_into("<Q", self.m.mm, 0, SIGNAL_MAGIC)
+        self.m.store_u64(0, SIGNAL_MAGIC)
         self.seq = 0
 
     def heartbeat(self):
-        struct.pack_into("<q", self.m.mm, 32, _now_ns())
+        self.m.i64[32 // 8] = _now_ns()
 
     def publish(self, *, t_market_ns: int, ttl_ns: int, buy_venue: str, sell_venue: str,
                 buy_px: float, sell_px: float, max_qty_btc: float, edge_bps: float, dev_bps: float,
@@ -89,21 +112,21 @@ class SignalPublisher:
         feats += [math.nan] * (16 - len(feats))
         flags = (FLAG_REPLAY if replay else 0) | (FLAG_ANALYTICS if features else 0) | \
                 (FLAG_GATE_PASSED if gate_passed else 0)
-        struct.pack_into("<Q", self.m.mm, off, 0)                       # stamp = 0: being written
+        self.m.store_u64(off, 0)                                        # stamp = 0: being written
         struct.pack_into(SIGNAL_PAYLOAD_FMT, self.m.mm, off + 8,
                          seq, int(t_market_ns), _now_ns(), int(ttl_ns),
                          VENUE_ID.get(buy_venue, 0), VENUE_ID.get(sell_venue, 0), flags, 0,
                          buy_px, sell_px, max_qty_btc, edge_bps, dev_bps, theta_bps, norm_bps, fee_rt_bps,
                          *feats, symbol.encode()[:16])
-        struct.pack_into("<Q", self.m.mm, off, seq + 1)                 # stamp = seq + 1: valid
-        struct.pack_into("<Q", self.m.mm, 24, seq + 1)                  # header.write_seq
+        self.m.store_u64(off, seq + 1)                                  # stamp = seq + 1: valid
+        self.m.store_u64(24, seq + 1)                                   # header.write_seq
+        self.heartbeat()                                                # publishing implies alive
         self.seq = seq + 1
         return seq
 
     def close(self):
         struct.pack_into("<I", self.m.mm, 40, 2)                        # writer_state = stopped
-        self.m.mm.flush()
-        self.m.mm.close()
+        self.m.close()
 
 
 class ReportReader:
@@ -134,13 +157,13 @@ class ReportReader:
     def heartbeat_age_ms(self) -> float | None:
         if not self._open():
             return None
-        return (_now_ns() - self.m.header()[6]) / 1e6
+        return (_now_ns() - int(self.m.i64[32 // 8])) / 1e6
 
     def poll(self) -> list[dict]:
         if not self._open():
             return []
         out = []
-        w = self.m.header()[5]
+        w = self.m.load_u64(24)
         if w < self.next:                         # SPARK side restarted and reset its ring
             self.next = 0
         if w - self.next > self.cap:
@@ -149,11 +172,11 @@ class ReportReader:
             seq = self.next
             self.next += 1
             off = HEADER_BYTES + (seq & (self.cap - 1)) * REPORT_SIZE
-            s1 = struct.unpack_from("<Q", self.m.mm, off)[0]
+            s1 = self.m.load_u64(off)
             if s1 != seq + 1:
                 continue
             f = struct.unpack_from(REPORT_FMT, self.m.mm, off)
-            if struct.unpack_from("<Q", self.m.mm, off)[0] != s1:
+            if self.m.load_u64(off) != s1:
                 continue
             out.append({"signal_id": f[1], "t_received_ns": f[2], "t_decided_ns": f[3],
                         "decision": DECISIONS.get(f[4], str(f[4])), "reason_code": f[5],

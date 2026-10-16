@@ -69,6 +69,8 @@ two free doubles (e.g. expected slippage, realised P&L).
 
 1. Wrong `magic`/`version`/`slot_size` → ignore the ring entirely.
 2. `now − heartbeat_ns > 1 s` → publisher dead → REJECT_STALE everything.
+   (The writer refreshes the heartbeat on every publish and at least every
+   100 ms while idle; HMA's console does it every 50 ms.)
 3. `now > t_publish_ns + ttl_ns` → REJECT_TTL, never trade a late signal.
 4. HMA silent ≠ "no opportunity": SPARK continues its own hedging/persist logic
    for anything already open; the bridge never cancels or creates hedges.

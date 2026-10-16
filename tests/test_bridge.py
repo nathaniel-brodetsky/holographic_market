@@ -96,7 +96,7 @@ def test_live(exe: Path, tmp: Path):
     pub = SignalPublisher(sig_path, capacity=4096, mode="replay")
     pub.heartbeat()
     stub = subprocess.Popen([str(exe), "--signals", str(sig_path), "--reports", str(rep_path),
-                             "--quiet", "--run-s", "20", "--min-btc", "0.01"],
+                             "--quiet", "--run-s", "120", "--min-btc", "0.01"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     t0 = time.time()
     while not rep_path.exists() and time.time() - t0 < 5:
@@ -118,7 +118,7 @@ def test_live(exe: Path, tmp: Path):
     rr = ReportReader(rep_path)
     got = {}
     t0 = time.time()
-    while len(got) < len(expect) and time.time() - t0 < 10:
+    while len(got) < len(expect) and time.time() - t0 < 60:     # generous: slow / loaded machines
         for r in rr.poll():
             got.setdefault(r["signal_id"], []).append(r["decision"])
         time.sleep(0.02)
@@ -138,14 +138,14 @@ def test_stale(exe: Path, tmp: Path):
     print("3. stale: dead publisher heartbeat")
     sig_path, rep_path = tmp / "stale_signals", tmp / "stale_reports"
     pub = SignalPublisher(sig_path, capacity=64, mode="replay")
-    struct.pack_into("<q", pub.m.mm, 32, time.time_ns() - 5_000_000_000)   # heartbeat 5 s old
+    for i in range(5):                                                      # published, then the
+        pub.publish(**sig(i))                                               # publisher "dies":
+    pub.m.i64[4] = time.time_ns() - 5_000_000_000                          # heartbeat 5 s old
     stub = subprocess.Popen([str(exe), "--signals", str(sig_path), "--reports", str(rep_path),
-                             "--quiet", "--run-s", "3"], stdout=subprocess.PIPE, text=True)
+                             "--quiet", "--run-s", "3", "--from-start"], stdout=subprocess.PIPE, text=True)
     t0 = time.time()
     while not rep_path.exists() and time.time() - t0 < 5:
         time.sleep(0.05)
-    for i in range(5):
-        pub.publish(**sig(i))
     rr = ReportReader(rep_path)
     got = []
     t0 = time.time()

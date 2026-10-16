@@ -17,6 +17,9 @@
 // write_seq, and only if it moved does it copy the new slots. All integers are
 // little-endian, times are CLOCK_REALTIME nanoseconds unless noted.
 //
+// The writer refreshes header.heartbeat_ns on every publish and at least
+// every 100 ms while idle.
+//
 // Fail-safe rules for the reader (see SPEC.md):
 //   * header.magic / version mismatch       -> ignore the ring
 //   * now - header.heartbeat_ns > 1 s        -> publisher considered dead
@@ -211,6 +214,7 @@ public:
                     sizeof(Slot) - 8);
         __atomic_store_n(&s->stamp, seq + 1, __ATOMIC_RELEASE);
         __atomic_store_n(&hdr()->write_seq, seq + 1, __ATOMIC_RELEASE);
+        heartbeat();                       // publishing implies the writer is alive
         return seq;
     }
 
