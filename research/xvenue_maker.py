@@ -28,6 +28,10 @@ directions d (+1: buy Q passively / sell H; -1: sell Q passively / buy H):
             Optional gap trade-out (--gap-bps): if the hedge price is more than
             gap bps worse than the touch at fill time, do not hedge; close the
             Q leg as a taker instead.
+  DISTANCE  --hedge-ms D: one-way delay between the server (co-located with Q) and H.
+            H's quotes are seen D late (they price our quote), and a hedge sent
+            at t executes against H's book at t + D (lookup at t + 2D on the
+            delayed stream). D = 0 means both venues in one place.
   EXIT      a passive order on Q (opposite side) priced so that, hedged at H's
             touch, the round trip makes its fees + min_profit; requoted like the
             entry; hedged on H as a taker L after its fill.
@@ -90,8 +94,11 @@ def load_trades(root: Path, venue: str, day: str, clock: str) -> pd.DataFrame:
     return df
 
 
-def align_pair(qq: pd.DataFrame, qh: pd.DataFrame):
-    """Q and H quotes on the union of their timestamps (forward-filled)."""
+def align_pair(qq: pd.DataFrame, qh: pd.DataFrame, h_delay_us: int = 0):
+    """Q and H quotes on the union of their timestamps (forward-filled).
+    h_delay_us: H's quotes reach us this much later (server sits next to Q)."""
+    if h_delay_us:
+        qh = qh.assign(ts=qh.ts + h_delay_us)
     t = np.unique(np.concatenate([qq.ts.to_numpy(), qh.ts.to_numpy()]))
     t = t[t >= max(qq.ts.iloc[0], qh.ts.iloc[0])]
     out = {"t": t}
@@ -124,7 +131,7 @@ def _ceil_tick(x, tick):
 @njit(cache=True)
 def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
               tt, tp, tsz, tside,
-              d, theta, lat_us, tick, clip, rq_bps, hold_us, gap_bps, g_exit,
+              d, theta, lat_us, hl_us, tick, clip, rq_bps, hold_us, gap_bps, g_exit,
               mQ, tQ, tH, out):
     n = t.shape[0]
     m = tt.shape[0]
@@ -219,8 +226,10 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
             cur = i
             # timeout: cancel the exit quote, close both legs as takers
             if phase == 2 and now - tpos >= hold_us:
-                xq = qb[i] if d == 1 else qa[i]
-                y = ha[i] if d == 1 else hb[i]
+                kq = np.searchsorted(t, now + lat_us, side="right") - 1
+                kh = np.searchsorted(t, now + lat_us + hl_us, side="right") - 1
+                xq = qb[kq] if d == 1 else qa[kq]
+                y = ha[kh] if d == 1 else hb[kh]
                 gross = d * (math.log(xq / P) - math.log(y / Hf)) * 1e4
                 fees = mQ + tH + tQ + tH
                 if ntr < K:
@@ -292,11 +301,11 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
                         dev = d * math.log(Rf / P) * 1e4 - d * mu[cur]
                         k = np.searchsorted(t, now + 1_000_000, side="right") - 1
                         mk1s = d * math.log(0.5 * (qb[k] + qa[k]) / P) * 1e4
-                        th = now + lat_us
+                        th = now + lat_us + hl_us
                         phase = 1
                     else:
                         Xp = lp
-                        th = now + lat_us
+                        th = now + lat_us + hl_us
                         phase = 3
             j += 1
 
@@ -358,7 +367,8 @@ def main():
     ap.add_argument("--dates", default="2026-07-01,2026-08-01,2026-09-01,2026-10-01")
     ap.add_argument("--clock", choices=["local", "exchange"], default="local")
     ap.add_argument("--thetas", default="2,4,6,8,10")
-    ap.add_argument("--latencies-ms", default="5,50")
+    ap.add_argument("--latencies-ms", default="5,50", help="server <-> Q (quote, cancel, fill notice)")
+    ap.add_argument("--hedge-ms", default="0", help="one-way server -> H distance, e.g. 0,25 (Tokyo-HK ~25)")
     ap.add_argument("--grids", default="spark,dma")
     ap.add_argument("--maker", help="override maker bps per venue, e.g. binance-futures=-0.5")
     ap.add_argument("--taker", help="override taker bps per venue")
@@ -379,6 +389,7 @@ def main():
     days = [d.strip() for d in args.dates.split(",") if d.strip()]
     thetas = [float(x) for x in args.thetas.split(",")]
     lats = [float(x) for x in args.latencies_ms.split(",")]
+    hms = [float(x) for x in args.hedge_ms.split(",")]
     grids = {}
     for gname in [g.strip() for g in args.grids.split(",") if g.strip()]:
         mk, tk = GRIDS[gname]
@@ -394,7 +405,7 @@ def main():
     for gname, (mk, tk) in grids.items():
         print(f"grid {gname:5s}: " + ", ".join(f"{SHORT[v]} mk {mk[v]:+.2f} / tk {tk[v]:.2f}" for v in venues)
               + ("   (maker ASSUMED 0)" if gname == "dma" and not args.maker else ""))
-    print(f"thetas={thetas}  latencies_ms={lats}  clip={args.clip_btc} BTC  requote={args.requote_bps} bps  "
+    print(f"thetas={thetas}  latencies_ms={lats}  hedge_ms={hms}  clip={args.clip_btc} BTC  requote={args.requote_bps} bps  "
           f"hold={args.hold_s:g}s  gap trade-out={'off' if args.gap_bps <= 0 else f'{args.gap_bps:g} bps'}")
 
     rows = []
@@ -410,8 +421,8 @@ def main():
             continue
         for v in venues:
             print(f"  {SHORT[v]}: {len(quotes[v]):>11,} quotes  {len(trades[v]):>10,} trades")
-        for Q, H in itertools.permutations(venues, 2):
-            A = align_pair(quotes[Q], quotes[H])
+        for (Q, H), hm in itertools.product(itertools.permutations(venues, 2), hms):
+            A = align_pair(quotes[Q], quotes[H], int(hm * 1000))
             t = A["t"]
             mu = ewma_causal(t, np.log(((A["hb"] + A["ha"]) / 2) / ((A["qb"] + A["qa"]) / 2)) * 1e4, args.halflife_s)
             ok = ((t - A["qts"]) <= max_age_us) & ((t - A["hts"]) <= max_age_us) & (t >= t[0] + int(args.warmup_s * 1e6))
@@ -426,14 +437,14 @@ def main():
                 buf = np.zeros((200_000, NCOL))
                 n, nmsg, nfill = run_maker(t, A["qb"], A["qa"], A["qbs"], A["qas"], A["hb"], A["ha"], mu, ok,
                                            tt, tp, tsz, tside,
-                                           d, th_, int(L * 1000), TICK[Q], clip, args.requote_bps,
+                                           d, th_, int(L * 1000), int(2 * hm * 1000), TICK[Q], clip, args.requote_bps,
                                            int(args.hold_s * 1e6), args.gap_bps, g_exit,
                                            mk[Q], tk[Q], tk[H], buf)
                 lab = f"{'buy' if d == 1 else 'sell'} {SHORT[Q]}(mk) / {SHORT[H]}(tk)"
-                msgs.append({"grid": gname, "theta": th_, "latency_ms": L, "day": day, "pair": lab,
+                msgs.append({"grid": gname, "theta": th_, "latency_ms": L, "hedge_ms": hm, "day": day, "pair": lab,
                              "msgs": nmsg, "fills": nfill})
                 for r in buf[:n]:
-                    rows.append({"day": day, "grid": gname, "theta": th_, "latency_ms": L, "pair": lab,
+                    rows.append({"day": day, "grid": gname, "theta": th_, "latency_ms": L, "hedge_ms": hm, "pair": lab,
                                  "quote": SHORT[Q], "hedge": SHORT[H], "dir": d,
                                  "fill_ts": int(r[C_TF]), "outcome": OUTCOMES[int(r[C_CODE])],
                                  "gross": r[C_GROSS], "fees": r[C_FEES], "net": r[C_NET],
@@ -461,15 +472,18 @@ def main():
         if sub.empty:
             continue
         print(f"\n-- grid {gname}: all pairs combined --")
-        s = summarize(sub, ["theta", "latency_ms"], n_days)
-        mm = M[M.grid == gname].groupby(["theta", "latency_ms"])[["msgs", "fills"]].sum() / n_days
+        key = ["theta", "latency_ms", "hedge_ms"]
+        s = summarize(sub, key, n_days)
+        mm = M[M.grid == gname].groupby(key)[["msgs", "fills"]].sum() / n_days
         s["msgs/day"] = mm.msgs
         print(s.to_string())
+        print(f"\n-- grid {gname}: net bps by day (sum over trips; is it every day or one lucky day?) --")
+        print(sub.pivot_table(index=key, columns="day", values="net", aggfunc="sum", fill_value=0.0).to_string())
     best = None
     for gname in grids:
         sub = df[df.grid == gname]
         if not sub.empty:
-            s = summarize(sub, ["theta", "latency_ms", "pair"], n_days)
+            s = summarize(sub, ["theta", "latency_ms", "hedge_ms", "pair"], n_days)
             s = s[s.trips >= 5]
             print(f"\n-- grid {gname}: best 12 pair/direction cells (>= 5 round trips) --")
             print(s.sort_values("per_day_net", ascending=False).head(12).to_string())
@@ -477,7 +491,7 @@ def main():
                 best = s
     df.to_csv(out_dir / "maker_trips.csv", index=False)
     M.to_csv(out_dir / "maker_msgs.csv", index=False)
-    summarize(df, ["grid", "theta", "latency_ms", "pair"], n_days).to_csv(out_dir / "maker_summary.csv")
+    summarize(df, ["grid", "theta", "latency_ms", "hedge_ms", "pair"], n_days).to_csv(out_dir / "maker_summary.csv")
     print(f"\n  per-trip detail: {out_dir / 'maker_trips.csv'}")
     print(f"  summary:         {out_dir / 'maker_summary.csv'}")
     print("\nNOTES: clip is small and the hedge always fills at the touch; queue position is never better than")

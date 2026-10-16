@@ -21,7 +21,7 @@ mu, ok = np.zeros(n), np.ones(n, bool)
 def run(tt, tp, tsz, side, lat_ms=5):
     out = np.zeros((100, NCOL))
     r = run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok, np.array(tt, np.int64), np.array(tp, float),
-                  np.array(tsz, float), np.array(side, np.int8), 1, 2.0, lat_ms * 1000, 0.1, 0.01, 0.5,
+                  np.array(tsz, float), np.array(side, np.int8), 1, 2.0, lat_ms * 1000, 0, 0.1, 0.01, 0.5,
                   int(0.5e6), 0.0, 5.6, -0.2, 3.0, 3.0, out)
     return r, out
 
