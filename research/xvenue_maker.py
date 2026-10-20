@@ -65,6 +65,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import itertools
 import math
 import sys
@@ -130,16 +131,23 @@ def _file(root: Path, inst: str, dtype: str, day: str) -> Path:
 
 
 def load_quotes_i(root: Path, inst: str, day: str, clock: str, dtype: str = "quotes") -> pd.DataFrame:
+    """Read in chunks (a native book_ticker day can be 35M rows); sizes kept as float32."""
     f = _file(root, inst, dtype, day)
     if not f.exists():
         raise FileNotFoundError(f)
     col = "local_timestamp" if clock == "local" else "timestamp"
-    df = pd.read_csv(f, usecols=[col, "bid_price", "ask_price", "bid_amount", "ask_amount"],
-                     dtype={col: np.int64, "bid_price": np.float64, "ask_price": np.float64,
-                            "bid_amount": np.float64, "ask_amount": np.float64})
-    df = df.dropna()
-    df = df[(df.bid_price > 0) & (df.ask_price > df.bid_price)]
-    df = df.rename(columns={col: "ts"}).sort_values("ts", kind="stable")
+    parts = []
+    for c in pd.read_csv(f, usecols=[col, "bid_price", "ask_price", "bid_amount", "ask_amount"],
+                         dtype={col: np.int64, "bid_price": np.float64, "ask_price": np.float64,
+                                "bid_amount": np.float32, "ask_amount": np.float32}, chunksize=4_000_000):
+        c = c.dropna()
+        c = c[(c.bid_price > 0) & (c.ask_price > c.bid_price)]
+        c = c[~c[col].duplicated(keep="last")]              # most duplicates are adjacent: drop them early
+        parts.append(c.rename(columns={col: "ts"}))
+    df = pd.concat(parts, ignore_index=True)
+    del parts
+    if not df.ts.is_monotonic_increasing:
+        df = df.sort_values("ts", kind="stable")
     return df.drop_duplicates("ts", keep="last").reset_index(drop=True)
 
 
@@ -148,10 +156,19 @@ def load_trades_i(root: Path, inst: str, day: str, clock: str) -> pd.DataFrame:
     if not f.exists():
         raise FileNotFoundError(f)
     col = "local_timestamp" if clock == "local" else "timestamp"
-    df = pd.read_csv(f, usecols=[col, "side", "price", "amount"],
-                     dtype={col: np.int64, "side": str, "price": np.float64, "amount": np.float64})
-    df = df[df.side.isin(["buy", "sell"]) & (df.price > 0) & (df.amount > 0)]
-    return df.rename(columns={col: "ts"}).sort_values("ts", kind="stable").reset_index(drop=True)
+    parts = []
+    for c in pd.read_csv(f, usecols=[col, "side", "price", "amount"],
+                         dtype={col: np.int64, "side": "category", "price": np.float64, "amount": np.float64},
+                         chunksize=4_000_000):
+        c = c[c.side.isin(["buy", "sell"]) & (c.price > 0) & (c.amount > 0)]
+        parts.append(pd.DataFrame({"ts": c[col].to_numpy(), "price": c.price.to_numpy(),
+                                   "amount": c.amount.to_numpy(),
+                                   "side": np.where(c.side.to_numpy() == "buy", 1, -1).astype(np.int8)}))
+    df = pd.concat(parts, ignore_index=True)
+    del parts
+    if not df.ts.is_monotonic_increasing:
+        df = df.sort_values("ts", kind="stable").reset_index(drop=True)
+    return df
 
 
 def infer_tick(q: pd.DataFrame) -> float:
@@ -629,7 +646,7 @@ def main():
                 tt = tr.ts.to_numpy(np.int64)
                 tp = tr.price.to_numpy(np.float64)
                 tsz = tr.amount.to_numpy(np.float64)
-                tside = np.where(tr.side.to_numpy() == "buy", 1, -1).astype(np.int8)
+                tside = tr.side.to_numpy()
                 mid_med = float(np.median(0.5 * (A["qb"] + A["qa"])))
                 qunit, hunit = contract_unit(Q, asset), contract_unit(H, asset)
                 lq, lh = inst_label(Q, asset), inst_label(H, asset)
@@ -661,6 +678,7 @@ def main():
                                      "_qi": Q, "_hi": H, "_qty": qty, "_qunit": qunit, "_hunit": hunit,
                                      "_th1": int(r[C_TH1]), "_th2": int(r[C_TH2]), "_tq": int(r[C_TQ])})
                 del A, t, mu, ok
+                gc.collect()
             if args.depth and len(rows) > day_start:
                 t1 = time.time()
                 try:
@@ -669,6 +687,7 @@ def main():
                     sys.exit(f"--depth needs top-5 snapshots: {e}")
                 print(f"  depth costs from book_snapshot_5 in {time.time() - t1:.0f}s", flush=True)
             del quotes, trades
+            gc.collect()
             print(f"  simulated in {time.time() - t0:.0f}s; round trips so far: {len(rows):,}", flush=True)
 
     if not rows:
