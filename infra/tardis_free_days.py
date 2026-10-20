@@ -25,6 +25,9 @@ Usage:
   python tardis_free_days.py --dates 2026-10-01,2026-09-01
   python tardis_free_days.py --dry-run               # list URLs only
   python tardis_free_days.py --check                 # sanity-check downloaded files
+  python tardis_free_days.py --symbols BTC,ETH --venues binance-futures --instruments 'binance-futures:{A}USDC'
+  python tardis_free_days.py --venues '' --instruments 'binance:{A}USDT,binance:{A}USDC,binance:{A}USD1'
+  (any Tardis exchange id works in --instruments, e.g. binance = Binance spot)
 """
 from __future__ import annotations
 
@@ -168,6 +171,9 @@ def main():
     ap.add_argument("--symbols", default="BTC", help="base assets, e.g. BTC,ETH")
     ap.add_argument("--venues", default=",".join(DEFAULT_VENUES),
                     help=f"comma list; available: {', '.join(VENUES)}")
+    ap.add_argument("--instruments", default="",
+                    help="extra exchange:symbol per asset, {A} = asset, e.g. "
+                         "'binance-futures:{A}USDC,binance:{A}USDT,binance:{A}USD1' (use --venues '' for only these)")
     ap.add_argument("--types", default="quotes,trades")
     ap.add_argument("--months", type=int, default=4, help="number of free first-of-month days")
     ap.add_argument("--dates", help="explicit YYYY-MM-DD list (non-1st days need TARDIS_API_KEY)")
@@ -195,9 +201,12 @@ def main():
     for v in venues:
         if v not in VENUES:
             sys.exit(f"unknown venue {v}; choose from {list(VENUES)}")
+    extra = [x.strip() for x in args.instruments.split(",") if x.strip()]
+    pairs = [(v, VENUES[v](s)) for s in symbols for v in venues] + \
+            [tuple(x.format(A=s).split(":", 1)) for s in symbols for x in extra]
 
-    jobs = [(d, v, t, VENUES[v](s)) for d in days for s in symbols for v in venues for t in types]
-    print(f"{len(jobs)} files: days={[str(d) for d in days]} venues={venues} types={types} symbols={symbols}")
+    jobs = [(d, v, t, sym) for d in days for (v, sym) in pairs for t in types]
+    print(f"{len(jobs)} files: days={[str(d) for d in days]} instruments={[f'{v}:{s}' for v, s in pairs]} types={types}")
     results = {}
     for i, (d, v, t, sym) in enumerate(jobs, 1):
         url = url_for(v, t, d, sym)
