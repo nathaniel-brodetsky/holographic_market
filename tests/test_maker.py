@@ -18,11 +18,11 @@ ha = hb + 0.1
 mu, ok = np.zeros(n), np.ones(n, bool)
 
 
-def run(tt, tp, tsz, side, lat_ms=5):
+def run(tt, tp, tsz, side, lat_ms=5, vol=False):
     out = np.zeros((100, NCOL))
     r = run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok, np.array(tt, np.int64), np.array(tp, float),
                   np.array(tsz, float), np.array(side, np.int8), 1, 2.0, lat_ms * 1000, 0, 0.1, 0.01, 0.5,
-                  int(0.5e6), 0.0, 5.6, -0.2, 3.0, 3.0, out)
+                  int(0.5e6), 0.0, 5.6, -0.2, 3.0, 3.0, out, vol)
     return r, out
 
 
@@ -41,5 +41,9 @@ r, o = run([20000], [99.9], [0.001], [-1])
 check(r[2] >= 1 and o[0, 0] == 20000, "a trade through our price fills at once")
 r, o = run([20000], [100.0], [5.0], [1])
 check(r[2] == 0, "a buy aggressor never fills our bid")
+r, o = run([20000], [99.9], [0.001], [-1], vol=True)
+check(r[2] == 0, "volume fills: a 0.001 trade through our price does not fill a 0.01 clip queued behind 1.0")
+r, o = run([20000, 21000], [99.9, 99.8], [0.6, 0.5], [-1, -1], vol=True)
+check(r[2] >= 1 and o[0, 0] == 21000, "volume fills: the clip fills once the sweep volume passes queue (1.0) + clip")
 print("\nMAKER OK" if not fails else f"\nMAKER FAILED ({fails})")
 sys.exit(1 if fails else 0)

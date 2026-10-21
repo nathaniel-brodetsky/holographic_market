@@ -218,7 +218,7 @@ def _ceil_tick(x, tick):
 def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
               tt, tp, tsz, tside,
               d, theta, lat_us, hl_us, tick, clip, rq_bps, hold_us, gap_bps, g_exit,
-              mQ, tQ, tH, out):
+              mQ, tQ, tH, out, vol_fill=False):
     n = t.shape[0]
     m = tt.shape[0]
     eps = tick * 1e-3
@@ -376,7 +376,16 @@ def run_maker(t, qb, qa, qbs, qas, hb, ha, mu, ok,
                 p = tp[j]
                 filled = False
                 if (lside == 1 and p < lp - eps) or (lside == -1 and p > lp + eps):
-                    filled = True
+                    if vol_fill:
+                        # the sweep went through our level: it fills us only with the volume it actually
+                        # traded (others queued ahead first); behind-the-touch orders start with no queue
+                        if lq > 1e299:
+                            lq = 0.0
+                        lq -= tsz[j]
+                        if lq <= -clip:
+                            filled = True
+                    else:
+                        filled = True
                 elif abs(p - lp) <= eps:
                     lq -= tsz[j]
                     if lq <= -clip:
@@ -439,20 +448,20 @@ def fee_for(inst: str, grid: dict, override: dict, what: str) -> float:
     sys.exit(f"no {what} fee for {inst}: pass --{what} {ex}=<bps> (or {inst}=<bps>)")
 
 
-def load_book5_at(root: Path, inst: str, day: str, clock: str, times_us: np.ndarray):
+def load_book5_at(root: Path, inst: str, day: str, clock: str, times_us: np.ndarray, levels: int = 5):
     """Top-5 book in force at each time (last book_snapshot_5 row at or before it).
     Reads the file twice (timestamps, then only the needed rows in chunks) to stay light on memory.
     Returns (bid_px, bid_sz, ask_px, ask_sz), each (len(times), 5); NaN where no snapshot yet."""
-    f = _file(root, inst, "book_snapshot_5", day)
+    f = _file(root, inst, f"book_snapshot_{levels}", day)
     if not f.exists():
-        raise FileNotFoundError(f"{f}  (download it with --types book_snapshot_5)")
+        raise FileNotFoundError(f"{f}  (download it with --types book_snapshot_{levels})")
     col = "local_timestamp" if clock == "local" else "timestamp"
     ts = pd.read_csv(f, usecols=[col], dtype={col: np.int64})[col].to_numpy()
     order = np.argsort(ts, kind="stable")
     pos = np.searchsorted(ts[order], times_us, side="right") - 1
     file_row = np.where(pos >= 0, order[np.maximum(pos, 0)], -1)
     need = np.unique(file_row[file_row >= 0])
-    names = [f"{s}[{i}].{k}" for s in ("bids", "asks") for k in ("price", "amount") for i in range(5)]
+    names = [f"{s}[{i}].{k}" for s in ("bids", "asks") for k in ("price", "amount") for i in range(levels)]
     got = {}
     off = 0
     for ch in pd.read_csv(f, usecols=names, dtype=np.float64, chunksize=2_000_000):
@@ -462,11 +471,12 @@ def load_book5_at(root: Path, inst: str, day: str, clock: str, times_us: np.ndar
             for r, v in zip(sel.tolist(), vals):
                 got[r] = v
         off += len(ch)
-    out = np.full((len(times_us), 20), np.nan)
+    n = levels
+    out = np.full((len(times_us), 4 * n), np.nan)
     for k, r in enumerate(file_row.tolist()):
         if r >= 0 and r in got:
             out[k] = got[r]
-    return out[:, 0:5], out[:, 5:10], out[:, 10:15], out[:, 15:20]
+    return out[:, 0:n], out[:, n:2 * n], out[:, 2 * n:3 * n], out[:, 3 * n:4 * n]
 
 
 def walk_cost(px: np.ndarray, sz: np.ndarray, size: float, buy: bool):
@@ -486,7 +496,7 @@ def walk_cost(px: np.ndarray, sz: np.ndarray, size: float, buy: bool):
     return cost, (rem > 1e-12) & ~missing, missing
 
 
-def add_depth_costs(day_rows: list[dict], root: Path, day: str, clock: str):
+def add_depth_costs(day_rows: list[dict], root: Path, day: str, clock: str, levels: int = 5):
     """Charge every taker leg of the day's round trips its sweep cost through the top 5 levels."""
     legs = []                                        # (row index, instrument, time, buy?, size in venue units)
     for k, r in enumerate(day_rows):
@@ -504,7 +514,7 @@ def add_depth_costs(day_rows: list[dict], root: Path, day: str, clock: str):
     miss = np.zeros(len(day_rows), bool)
     L = pd.DataFrame(legs, columns=["k", "inst", "t", "buy", "size"])
     for inst, g in L.groupby("inst"):
-        bp, bs, ap_, as_ = load_book5_at(root, inst, day, clock, g.t.to_numpy(np.int64))
+        bp, bs, ap_, as_ = load_book5_at(root, inst, day, clock, g.t.to_numpy(np.int64), levels)
         for (buy, size), gg in g.assign(_i=np.arange(len(g))).groupby(["buy", "size"]):
             ii = gg._i.to_numpy()
             c, sh, ms = walk_cost(ap_[ii] if buy else bp[ii], as_[ii] if buy else bs[ii], size, bool(buy))
@@ -566,6 +576,11 @@ def main():
     ap.add_argument("--clip-usd", default="", help="order size in USD per position, e.g. 40000,80000 (any asset)")
     ap.add_argument("--depth", action="store_true",
                     help="charge every taker leg its sweep through the top 5 levels (needs book_snapshot_5)")
+    ap.add_argument("--book-levels", type=int, default=5, choices=[5, 25],
+                    help="book depth for --depth: 5 (book_snapshot_5) or 25 (book_snapshot_25)")
+    ap.add_argument("--fill", choices=["print", "volume"], default="print",
+                    help="print: any trade through our price fills the whole clip (fine for small clips); "
+                         "volume: only the traded volume fills us (use for large clips)")
     ap.add_argument("--requote-bps", type=float, default=0.5, help="move the quote only if it is off by more")
     ap.add_argument("--hold-s", type=float, default=300.0, help="exit as taker after this")
     ap.add_argument("--min-profit", type=float, default=0.0, help="bps above round-trip fees for the exit quote")
@@ -614,7 +629,8 @@ def main():
     print(f"thetas={thetas}  latencies_ms={lats}  hedge_ms={hms}  clips={clips} {'USD' if use_usd else 'base'}  "
           f"requote={args.requote_bps} bps  hold={args.hold_s:g}s  "
           f"gap trade-out={'off' if args.gap_bps <= 0 else f'{args.gap_bps:g} bps'}  "
-          f"taker legs: {'swept through 5 levels' if args.depth else 'at the touch'}")
+          f"taker legs: {f'swept through {args.book_levels} levels' if args.depth else 'at the touch'}  "
+          f"passive fills: {args.fill}")
 
     rows = []
     msgs = []
@@ -661,7 +677,7 @@ def main():
                                                d, th_, int(L * 1000), int(2 * hm * 1000), ticks[Q],
                                                qty / qunit, args.requote_bps,
                                                int(args.hold_s * 1e6), args.gap_bps, g_exit,
-                                               mQ, tQ, tH, buf)
+                                               mQ, tQ, tH, buf, args.fill == "volume")
                     lab = f"{'buy' if d == 1 else 'sell'} {lq}(mk) / {lh}(tk)"
                     msgs.append({"asset": asset, "grid": gname, "theta": th_, "latency_ms": L, "hedge_ms": hm,
                                  "clip": cv, "day": day, "pair": lab, "msgs": nmsg, "fills": nfill})
@@ -682,10 +698,10 @@ def main():
             if args.depth and len(rows) > day_start:
                 t1 = time.time()
                 try:
-                    add_depth_costs(rows[day_start:], root, day, args.clock)
+                    add_depth_costs(rows[day_start:], root, day, args.clock, args.book_levels)
                 except FileNotFoundError as e:
                     sys.exit(f"--depth needs top-5 snapshots: {e}")
-                print(f"  depth costs from book_snapshot_5 in {time.time() - t1:.0f}s", flush=True)
+                print(f"  depth costs from book_snapshot_{args.book_levels} in {time.time() - t1:.0f}s", flush=True)
             del quotes, trades
             gc.collect()
             print(f"  simulated in {time.time() - t0:.0f}s; round trips so far: {len(rows):,}", flush=True)
@@ -707,8 +723,8 @@ def main():
     print("  hedge_slip: hedge price vs H's touch at the moment of our fill (negative = H moved away)")
     print("  fees      : actual fees paid per round trip (rebates included)")
     if args.depth:
-        print("  depth_cost: extra cost of sweeping the clip through H's (and Q's, on taker exits) top 5 levels;")
-        print("              net already includes it.  short% = trips where 5 levels were not enough")
+        print(f"  depth_cost: extra cost of sweeping the clip through H's (and Q's, on taker exits) top {args.book_levels} levels;")
+        print(f"              net already includes it.  short% = trips where {args.book_levels} levels were not enough")
     print(f"  usd/day   : net in USD per day at that clip ({'USD' if use_usd else 'base units'} per position; "
           "all pairs of the asset together; one position per pair+direction)")
     key = ["asset", "theta", "latency_ms", "hedge_ms", "clip"]
