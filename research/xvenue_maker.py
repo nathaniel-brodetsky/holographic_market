@@ -65,6 +65,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gc
 import itertools
 import math
@@ -103,6 +104,15 @@ EX_SHORT = {"binance-futures": "BIN", "binance": "BINS", "bybit": "BYB", "bybit-
 # Tardis amounts on OKX swaps are contracts: contract size in base units (queue and trade sizes stay in
 # venue units; only the clip is converted)
 OKX_CT = {"BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "DOGE": 1000.0, "LTC": 1.0, "BNB": 0.01}
+
+
+def free_memory():
+    """gc + hand freed heap back to the OS (glibc keeps it otherwise and the scope's MemoryMax kills us)."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
 
 
 def split_inst(inst: str) -> tuple[str, str]:
@@ -464,13 +474,16 @@ def load_book5_at(root: Path, inst: str, day: str, clock: str, times_us: np.ndar
     names = [f"{s}[{i}].{k}" for s in ("bids", "asks") for k in ("price", "amount") for i in range(levels)]
     got = {}
     off = 0
-    for ch in pd.read_csv(f, usecols=names, dtype=np.float64, chunksize=2_000_000):
+    chunk = 2_000_000 if levels <= 5 else 200_000   # 25 levels = 100 columns: keep chunks ~200 MB
+    for ch in pd.read_csv(f, usecols=names, dtype=np.float64, chunksize=chunk):
         sel = need[(need >= off) & (need < off + len(ch))]
         if len(sel):
             vals = ch[names].to_numpy()[sel - off]
             for r, v in zip(sel.tolist(), vals):
                 got[r] = v
         off += len(ch)
+        del ch
+    del ts, order
     n = levels
     out = np.full((len(times_us), 4 * n), np.nan)
     for k, r in enumerate(file_row.tolist()):
@@ -694,7 +707,9 @@ def main():
                                      "_qi": Q, "_hi": H, "_qty": qty, "_qunit": qunit, "_hunit": hunit,
                                      "_th1": int(r[C_TH1]), "_th2": int(r[C_TH2]), "_tq": int(r[C_TQ])})
                 del A, t, mu, ok
-                gc.collect()
+                free_memory()
+            del quotes, trades                       # the depth pass only needs the snapshots
+            free_memory()
             if args.depth and len(rows) > day_start:
                 t1 = time.time()
                 try:
@@ -702,8 +717,7 @@ def main():
                 except FileNotFoundError as e:
                     sys.exit(f"--depth needs top-5 snapshots: {e}")
                 print(f"  depth costs from book_snapshot_{args.book_levels} in {time.time() - t1:.0f}s", flush=True)
-            del quotes, trades
-            gc.collect()
+                free_memory()
             print(f"  simulated in {time.time() - t0:.0f}s; round trips so far: {len(rows):,}", flush=True)
 
     if not rows:
