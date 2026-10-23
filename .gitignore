@@ -39,3 +39,6 @@ engine/bin
 # Python bytecode
 __pycache__/
 *.pyc
+
+# built by tests/test_bridge.py
+bridge/spark_stub

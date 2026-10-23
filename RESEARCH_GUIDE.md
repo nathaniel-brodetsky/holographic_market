@@ -4,6 +4,8 @@ For anyone (person or AI) re-running the HMA research under other conditions.
 The math and the limits are in the doc "HMA V3 — математика и границы применимости";
 this file is the practical side: layout, data, commands, what to look at.
 
+Step-by-step run and test instructions: `TESTING.md`.
+
 **Ground rules**
 - Nothing here sends orders. All runs are backtests on historical tick data (Tardis.dev).
 - Report results from the *combined* rows, the per-day table and the out-of-sample split —
@@ -17,6 +19,7 @@ this file is the practical side: layout, data, commands, what to look at.
 | --- | --- |
 | `research/xvenue_maker.py` | **Main model.** Maker quote on Q + taker hedge on H (SPARK-style). Numba kernel `run_maker`, queue model, latency, depth cost, fees, per-day stats. |
 | `research/xvenue_arb.py` | Older taker–taker model (both legs market orders). Baseline: shows *no* edge. Also holds `TAKER_BPS` and `ewma_causal`. |
+| `research/maker_tstat.py` | Event-level t-statistics (overall, in-sample, out-of-sample) from `maker_trips.csv`. |
 | `research/maker_concurrency.py` | Peak open notional per venue and margin at a leverage, from `maker_trips.csv`. |
 | `research/xvenue_capacity.py` | Older capacity study (taker model). |
 | `infra/tardis_free_days.py` | Data downloader (free first-of-month days; other days need `TARDIS_API_KEY`). |
@@ -104,8 +107,8 @@ Same with `--assets ETH`: ≈ 2,075 trips, net ≈ +0.78 bps. If you are far off
 - `depth_cost`, `short%` — extra cost of sweeping the hedge through the book; `short%` > ~20% means
   the cost is understated (remainder priced at the last level).
 - **Per-day table** — is it every day, or two lucky days? Top 3 days currently give 75–82% of the total.
-- Event t-stat: trips within 2 s are one market event; compute t on per-event sums
-  (`maker_trips.csv`: group by `fill_ts` gaps < 2 s). Require t ≥ 2.
+- Event t-stat: trips within 2 s are one market event; t is computed on per-event sums, overall and
+  in/out of sample: `python research/maker_tstat.py <out>/maker_trips.csv`. Require t ≥ 2.
 - Out of sample: choose parameters on 2026-07..10, check unchanged on 2025-11..2026-06.
 
 Margin at a leverage:
