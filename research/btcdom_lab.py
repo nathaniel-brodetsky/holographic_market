@@ -16,6 +16,7 @@ btcdom_lab.py -- full research pipeline for BTCDOM relative-value trades (Binanc
   python research/btcdom_lab.py reconstruct
   python research/btcdom_lab.py ladder
   python research/btcdom_lab.py all --days 180          # the three in a row
+  python research/btcdom_lab.py carry                   # short perp + long replica held: funding of every leg
   python research/btcdom_lab.py selftest                # synthetic market with a known answer
 
 Data dir: ~/hma_data/btcdom (index.csv / perp.csv / funding.csv from btcdom_study.py are reused).
@@ -567,6 +568,76 @@ def cmd_ladder(a) -> int:
     return 0
 
 
+# ═══════════════════════════ 4. carry (exact, 180 days) ═══════════════════════
+def cmd_carry(a) -> int:
+    """Short BTCDOMUSDT perp + long the replica (long BTC, short alts at the reconstructed weekly weights), held.
+    Uses every leg's own funding, weekly turnover of the reconstructed weights, the perp-index basis and the
+    replica's tracking error. bps of notional per day."""
+    root = Path(a.data).expanduser()
+    idx, perp, spot = load_market(root)
+    W = pd.read_csv(root / "recon_weights.csv")
+    grid = idx.index
+    days = grid.floor("D")
+    wk = week_id(grid)
+
+    def daily(arr):
+        return pd.Series(arr, index=grid).groupby(days).sum()
+
+    f_dom = daily(funding_minutes(root / "funding.csv", grid))
+    f_btc = daily(funding_minutes(root / "funding" / "BTC.csv.gz", grid))
+    fa = {}
+    for c in W.asset.unique():
+        fa[c] = funding_minutes(root / "funding" / f"{c}.csv.gz", grid)
+    walt = np.zeros(len(grid))
+    turnover = {}
+    prev = None
+    for w, g in W.groupby("week"):
+        m = wk == w
+        ww = (g.set_index("asset").weight / g.weight.sum())
+        for c, v in ww.items():
+            walt[m] += v * fa[c][m]
+        if prev is not None:
+            turnover[w] = (ww.reindex(ww.index.union(prev.index)).fillna(0)
+                           - prev.reindex(ww.index.union(prev.index)).fillna(0)).abs().sum()
+        prev = ww
+    f_alt = daily(walt)
+    basis = pd.Series(1e4 * np.log(perp.to_numpy() / idx.to_numpy()), index=grid).groupby(days).last()
+    fit = pd.read_csv(root / "recon_fit.csv.gz", index_col=0)
+    fit.index = pd.DatetimeIndex(pd.to_datetime(fit.index, utc=True, format="ISO8601")).as_unit("ns")
+    trk = fit.resid_bp.reindex(grid).ffill().groupby(days).last()
+    rebal_cost = (a.fee + a.hs_alt)                                  # bp per unit of turnover (one side traded)
+    reb = pd.Series(0.0, index=f_dom.index)
+    for w, tv in turnover.items():
+        d0 = (ANCHOR + w * WEEK).floor("D")
+        if d0 in reb.index:
+            reb[d0] -= tv * rebal_cost
+    D = pd.DataFrame({"f_dom": f_dom, "f_btc": f_btc, "f_alt": f_alt, "basis_pnl": -basis.diff().fillna(0),
+                      "track_pnl": trk.diff().fillna(0), "rebal": reb}).dropna()
+    D["funding"] = D.f_dom - D.f_btc + D.f_alt
+    D["pnl_index"] = D.funding + D.basis_pnl + D.rebal                    # replica tracks the index exactly
+    D["pnl_replica"] = D.pnl_index + D.track_pnl                          # with our reconstructed weights
+    yrs = len(D) / 365
+    pd.set_option("display.float_format", lambda v: f"{v:,.2f}")
+    print(f"carry, exact legs: {D.index[0].date()} .. {D.index[-1].date()} ({len(D)} days); "
+          f"weekly turnover of the alt weights: median {np.median(list(turnover.values())) * 100:.1f}%")
+    rows = []
+    for col in ("f_dom", "f_btc", "f_alt", "funding", "basis_pnl", "rebal", "track_pnl", "pnl_index", "pnl_replica"):
+        x = D[col] * (-1 if col == "f_btc" else 1)
+        rows.append({"component": {"f_dom": "BTCDOM funding received", "f_btc": "BTC leg funding",
+                                   "f_alt": "alt legs funding", "funding": "net funding", "basis_pnl": "perp-index basis",
+                                   "rebal": "weekly rebalancing", "track_pnl": "replica tracking error",
+                                   "pnl_index": "TOTAL (replica = index)", "pnl_replica": "TOTAL (our replica)"}[col],
+                     "total_bp": x.sum(), "per_year_%": x.sum() / 100 / yrs, "daily_sd_bp": x.std()})
+    print(pd.DataFrame(rows).to_string(index=False))
+    for col in ("pnl_index", "pnl_replica"):
+        cum = D[col].cumsum()
+        print(f"  {col}: Sharpe {D[col].mean() / D[col].std() * np.sqrt(365):.2f}, max drawdown {(cum - cum.cummax()).min():.0f} bp, "
+              f"worst day {D[col].min():.0f} bp, months positive "
+              f"{(D[col].groupby(D.index.tz_convert(None).to_period('M')).sum() > 0).mean() * 100:.0f}%")
+    D.to_csv(root / "carry_exact_daily.csv")
+    return 0
+
+
 # ═══════════════════════════ selftest ══════════════════════════════════════════
 def cmd_selftest(a) -> int:
     """Synthetic market where the answer is known: index = sum q*BTC/alt with weekly q; perp = index * exp(OU)."""
@@ -666,6 +737,9 @@ def main() -> int:
     al.add_argument("--workers", type=int, default=4)
     al.add_argument("--only-premium", action="store_true")
     ladder_args(al)
+    cy = sub.add_parser("carry")
+    common(cy)
+    ladder_args(cy)
     st = sub.add_parser("selftest")
     common(st)
     ladder_args(st)
@@ -678,6 +752,8 @@ def main() -> int:
         return cmd_ladder(a)
     if a.cmd == "selftest":
         return cmd_selftest(a)
+    if a.cmd == "carry":
+        return cmd_carry(a)
     cmd_download(a)
     cmd_reconstruct(a)
     return cmd_ladder(a)

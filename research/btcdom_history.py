@@ -9,7 +9,9 @@ btcdom_history.py -- BTCDOM over its whole life (listing in 2021 -> now), hourly
                    and traded unchanged for the next 3; mean reversion and trend-following; costs and funding
                 B. perp vs its own index by year (basis level, size, how often it exceeds costs)
                 C. liquidity and funding by year (traded value, funding paid)
-  3. selftest   synthetic data with a known answer (mean-reverting spread -> positive; random walk -> ~0)
+  3. carry      short perp + long index replica held throughout: funding of every leg, basis P&L, rebalancing,
+                drawdowns, by year; open interest for capacity
+  4. selftest   synthetic data with a known answer (mean-reverting spread -> positive; random walk -> ~0)
 
   python research/btcdom_history.py download
   python research/btcdom_history.py analyze
@@ -128,7 +130,9 @@ def cmd_download(a) -> int:
     this_month = pd.Timestamp(year=now.year, month=now.month, day=1)
     months = pd.date_range(pd.Timestamp(a.start), this_month, freq="MS")[:-1]
     end = _ms(now.floor("h"))
-    for kind, sym in (("perp", "BTCDOMUSDT"), ("index", "BTCDOMUSDT"), ("premium", "BTCDOMUSDT"), ("ethbtc", "ETHBTC")):
+    kl = [] if a.only_funding else [("perp", "BTCDOMUSDT"), ("index", "BTCDOMUSDT"), ("premium", "BTCDOMUSDT"),
+                                     ("ethbtc", "ETHBTC")]
+    for kind, sym in kl:
         parts = []
         for m in months:
             p = _bulk(kind, sym, m)
@@ -146,14 +150,23 @@ def cmd_download(a) -> int:
         df.to_csv(root / f"h_{kind}.csv.gz", index=False)
         print(f"  {kind:8s} {len(df):,} hours  {pd.to_datetime(df.ts.min(), unit='ms')} .. "
               f"{pd.to_datetime(df.ts.max(), unit='ms')}", flush=True)
-    parts = [p for m in months if (p := _funding_month("BTCDOMUSDT", m)) is not None]
-    tail = _funding_rest("BTCDOMUSDT", _ms(this_month), end)
-    if tail is not None:
-        parts.append(tail)
-    if parts:
-        f = pd.concat(parts).drop_duplicates("ts").sort_values("ts")
-        f.to_csv(root / "h_funding.csv.gz", index=False)
-        print(f"  funding  {len(f):,} prints")
+    for asset in ["BTCDOM"] + [x.strip() for x in a.funding_assets.split(",") if x.strip()]:
+        sym = f"{asset}USDT"
+        parts = [p for m in months if (p := _funding_month(sym, m)) is not None]
+        tail = _funding_rest(sym, _ms(this_month), end)
+        if tail is not None:
+            parts.append(tail)
+        if parts:
+            f = pd.concat(parts).drop_duplicates("ts").sort_values("ts")
+            name = "h_funding.csv.gz" if asset == "BTCDOM" else f"h_funding_{asset}.csv.gz"
+            f.to_csv(root / name, index=False)
+            print(f"  funding {asset:6s} {len(f):,} prints", flush=True)
+    raw = _http(f"{FAPI}/futures/data/openInterestHist?symbol=BTCDOMUSDT&period=1d&limit=30")
+    if raw:
+        oi = pd.DataFrame(json.loads(raw))
+        if len(oi):
+            oi.to_csv(root / "h_open_interest.csv", index=False)
+            print(f"  open interest, last {len(oi)} days saved")
     return 0
 
 
@@ -342,6 +355,73 @@ def cmd_analyze(a) -> int:
     return 0
 
 
+def _daily_funding(root: Path, name: str) -> pd.Series:
+    p = root / name
+    if not p.exists():
+        return pd.Series(dtype=float)
+    s = _load(root, name.replace("h_", "").replace(".csv.gz", ""), "rate")
+    return (s * 1e4).groupby(s.index.floor("D")).sum()
+
+
+def cmd_carry(a) -> int:
+    """Short BTCDOMUSDT perp + long the index (replicated as long BTC, short alts by weight), held throughout.
+    Daily P&L (bps of notional) = funding received on the perp - funding paid on the BTC leg + funding received
+    on the short alts - change in the perp-index basis - weekly rebalancing cost."""
+    root = Path(a.data).expanduser()
+    f_dom = _daily_funding(root, "h_funding.csv.gz")
+    f_btc = _daily_funding(root, "h_funding_BTC.csv.gz")
+    w = {k: float(v) for k, v in (x.split("=") for x in a.weights.split(","))}
+    alts = {k: _daily_funding(root, f"h_funding_{k}.csv.gz") for k in w}
+    alts = {k: v for k, v in alts.items() if len(v)}
+    days = f_dom.index
+    A = pd.DataFrame({k: v.reindex(days) for k, v in alts.items()})
+    W = pd.DataFrame({k: np.where(A[k].notna(), w[k], 0.0) for k in A.columns}, index=days)
+    f_alt = (A.fillna(0) * W).sum(axis=1) / W.sum(axis=1).replace(0, np.nan)
+    perp, idx = _load(root, "perp"), _load(root, "index")
+    b = (1e4 * np.log(perp / idx)).dropna()
+    b_day = b.groupby(b.index.floor("D")).last().reindex(days).ffill()
+    D = pd.DataFrame({"f_dom": f_dom, "f_btc": f_btc.reindex(days), "f_alt": f_alt, "basis": b_day}).dropna()
+    D["funding"] = D.f_dom - D.f_btc + D.f_alt
+    D["basis_pnl"] = -D.basis.diff().fillna(0)
+    D["rebal"] = np.where(D.index.dayofweek == 3, -a.rebal_bp, 0.0)            # Thursdays
+    D["pnl"] = D.funding + D.basis_pnl + D.rebal
+    D["dom_only"] = D.f_dom + D.basis_pnl + D.rebal                             # if the hedge legs paid nothing
+
+    def stats(g):
+        cum = g.pnl.cumsum()
+        dd = (cum - cum.cummax()).min()
+        yrs = len(g) / 365
+        return {"days": len(g), "BTCDOM_funding_%yr": g.f_dom.sum() / 100 / yrs, "BTC_leg_%yr": -g.f_btc.sum() / 100 / yrs,
+                "alt_legs_%yr": g.f_alt.sum() / 100 / yrs, "basis_bp": g.basis_pnl.sum(), "rebal_bp": g.rebal.sum(),
+                "total_%yr": g.pnl.sum() / 100 / yrs, "sharpe": g.pnl.mean() / g.pnl.std() * np.sqrt(365),
+                "max_dd_bp": dd, "worst_day_bp": g.pnl.min(), "pos_months_%": (g.pnl.groupby(g.index.to_period("M")).sum() > 0).mean() * 100}
+
+    pd.set_option("display.width", 220)
+    pd.set_option("display.max_columns", 30)
+    pd.set_option("display.float_format", lambda v: f"{v:,.2f}")
+    print(f"carry: short BTCDOMUSDT perp + long index replica, held; {D.index[0].date()} .. {D.index[-1].date()} ({len(D)} days)")
+    print(f"hedge weights for alt funding: {a.weights} (normalised over assets with data); rebalance {a.rebal_bp} bp per week")
+    rows = [{"year": y, **stats(g)} for y, g in D.groupby(D.index.year)]
+    rows.append({"year": "ALL", **stats(D)})
+    print(pd.DataFrame(rows).to_string(index=False))
+    q = D.pnl.groupby(D.index.to_period("Q")).sum()
+    print(f"\nquarters positive: {(q > 0).sum()} of {len(q)};  worst quarter {q.min():+.0f} bp ({q.idxmin()}), "
+          f"best {q.max():+.0f} bp ({q.idxmax()})")
+    print(f"entry + exit once (taker on 22 legs) costs about {a.entry_exit_bp:g} bp in total, not included above")
+    print("\nBTCDOM funding vs the hedge legs, mean bp per day:  BTCDOM %+.2f  BTC leg %+.2f  alt legs %+.2f" %
+          (D.f_dom.mean(), -D.f_btc.mean(), D.f_alt.mean()))
+    oi_p = root / "h_open_interest.csv"
+    if oi_p.exists():
+        oi = pd.read_csv(oi_p)
+        col = "sumOpenInterestValue" if "sumOpenInterestValue" in oi else oi.columns[-1]
+        v = pd.to_numeric(oi[col], errors="coerce")
+        print(f"open interest BTCDOMUSDT, last {len(oi)} days: median ${v.median() / 1e6:.1f}m, "
+              f"min ${v.min() / 1e6:.1f}m, max ${v.max() / 1e6:.1f}m")
+    D.to_csv(root / "carry_daily.csv")
+    print(f"saved {root / 'carry_daily.csv'}")
+    return 0
+
+
 def cmd_selftest(a) -> int:
     import tempfile
     rng = np.random.default_rng(3)
@@ -369,15 +449,22 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("download", "analyze", "selftest"):
+    for name in ("download", "analyze", "selftest", "carry"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/btcdom_hist")
         p.add_argument("--start", default="2021-06-01", help="first month to try (BTCDOMUSDT listed mid-2021)")
         p.add_argument("--train-days", type=int, default=365)
         p.add_argument("--step-days", type=int, default=91)
         p.add_argument("--min-trades", type=int, default=8)
+        p.add_argument("--funding-assets", default="BTC,ETH,BNB,XRP,SOL,DOGE,ADA,TRX",
+                       help="hedge legs whose funding is downloaded")
+        p.add_argument("--weights", default="ETH=45,BNB=15,XRP=13,SOL=10,TRX=5,DOGE=2,ADA=1",
+                       help="alt weights in the replica (normalised) for the alt-leg funding")
+        p.add_argument("--rebal-bp", type=float, default=1.0, help="weekly rebalancing cost, bp of notional")
+        p.add_argument("--entry-exit-bp", type=float, default=13.0)
+        p.add_argument("--only-funding", action="store_true", help="download: funding and open interest only")
     a = ap.parse_args()
-    return {"download": cmd_download, "analyze": cmd_analyze, "selftest": cmd_selftest}[a.cmd](a)
+    return {"download": cmd_download, "analyze": cmd_analyze, "selftest": cmd_selftest, "carry": cmd_carry}[a.cmd](a)
 
 
 if __name__ == "__main__":
