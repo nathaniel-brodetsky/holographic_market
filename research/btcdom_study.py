@@ -104,6 +104,13 @@ def cmd_download(a) -> int:
 
 
 # ── analysis ──────────────────────────────────────────────────────────────────
+def _read(path: Path) -> pd.DataFrame:
+    """CSV written by `download`; timestamps can mix formats (funding times carry milliseconds)."""
+    df = pd.read_csv(path, index_col=0)
+    df.index = pd.to_datetime(df.index, utc=True, format="ISO8601").floor("min")
+    return df[~df.index.duplicated()].sort_index()
+
+
 def half_life(s: np.ndarray, step: int) -> tuple[float, float]:
     v = s[::step]
     ds, lag = np.diff(v), v[:-1]
@@ -154,8 +161,8 @@ def tstat(x):
 
 def cmd_analyze(a) -> int:
     d = Path(a.data).expanduser()
-    perp = pd.read_csv(d / "perp.csv", index_col=0, parse_dates=True).close.rename("dom")
-    eth = pd.read_csv(d / "ethbtc.csv", index_col=0, parse_dates=True).close.rename("ethbtc")
+    perp = _read(d / "perp.csv").close.rename("dom")
+    eth = _read(d / "ethbtc.csv").close.rename("ethbtc")
     df = pd.concat([perp, eth], axis=1, join="inner").dropna()
     n = len(df)
     cut = int(n * a.train)
@@ -193,8 +200,8 @@ def cmd_analyze(a) -> int:
     fund_bps = np.zeros(n)
     fpath = d / "funding.csv"
     if fpath.exists():
-        f = pd.read_csv(fpath, index_col=0, parse_dates=True).rate
-        pos = np.searchsorted(df.index.values, f.index.values)
+        f = _read(fpath).rate
+        pos = np.searchsorted(df.index.asi8, f.index.asi8)
         ok = pos < n
         fund_bps[pos[ok]] = f.to_numpy()[ok] * 1e4
         print(f"   funding BTCDOMUSDT: mean {f.mean() * 1e4:+.2f} bp per period, "
@@ -232,7 +239,7 @@ def cmd_analyze(a) -> int:
 
     ipath = d / "index.csv"
     if ipath.exists():
-        idx = pd.read_csv(ipath, index_col=0, parse_dates=True).close.rename("index")
+        idx = _read(ipath).close.rename("index")
         b = pd.concat([perp, idx], axis=1, join="inner").dropna()
         bb = 1e4 * np.log(b.dom / b["index"]).to_numpy()
         print(f"\nB. BTCDOMUSDT perp vs its index: {len(bb):,} minutes")
