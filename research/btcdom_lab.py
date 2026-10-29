@@ -71,7 +71,8 @@ def _norm_ts(v: np.ndarray) -> np.ndarray:
 
 
 def _bulk_klines(market: str, sym: str, month: pd.Timestamp) -> pd.DataFrame | None:
-    base = f"{VISION}/spot/monthly/klines" if market == "spot" else f"{VISION}/futures/um/monthly/klines"
+    base = {"spot": f"{VISION}/spot/monthly/klines", "um": f"{VISION}/futures/um/monthly/klines",
+            "premium": f"{VISION}/futures/um/monthly/premiumIndexKlines"}[market]
     raw = _http(f"{base}/{sym}/1m/{sym}-1m-{month:%Y-%m}.zip")
     if raw is None:
         return None
@@ -83,7 +84,8 @@ def _bulk_klines(market: str, sym: str, month: pd.Timestamp) -> pd.DataFrame | N
 
 
 def _rest_klines(market: str, sym: str, start: int, end: int) -> pd.DataFrame | None:
-    base, path = (SAPI, "/api/v3/klines") if market == "spot" else (FAPI, "/fapi/v1/klines")
+    base, path = {"spot": (SAPI, "/api/v3/klines"), "um": (FAPI, "/fapi/v1/klines"),
+                  "premium": (FAPI, "/fapi/v1/premiumIndexKlines")}[market]
     out, t = [], start
     while t < end:
         raw = _http(f"{base}{path}?symbol={sym}&interval=1m&startTime={t}&endTime={end}&limit=1000")
@@ -160,6 +162,9 @@ def cmd_download(a) -> int:
     start = end - a.days * 86_400_000
     assets = ["BTC"] + [x.strip() for x in a.alts.split(",") if x.strip()]
 
+    if a.only_premium:
+        assets = []
+
     def one(asset: str) -> str:
         msg = [asset]
         sp = _series("spot", f"{asset}USDT", start, end)
@@ -185,6 +190,12 @@ def cmd_download(a) -> int:
     with ThreadPoolExecutor(max_workers=a.workers) as ex:
         for line in ex.map(one, assets):
             print(" ", line, flush=True)
+    pr = _series("premium", "BTCDOMUSDT", start, end)          # basis at impact bid/ask (executable size)
+    if pr is not None and len(pr):
+        pr.to_csv(root / "premium.csv.gz", index=False)
+        print(f"  BTCDOMUSDT premium index (impact prices) {len(pr):,} minutes")
+    else:
+        print("  BTCDOMUSDT premium index: not available")
     if not (root / "index.csv").exists():
         print("  index.csv / perp.csv / funding.csv missing: run  python research/btcdom_study.py download "
               f"--days {a.days}")
@@ -238,7 +249,9 @@ def cmd_reconstruct(a) -> int:
     wk = week_id(idx.index)
     rows, fits = [], []
     print(f"index minutes {len(idx):,}  {idx.index[0]} .. {idx.index[-1]}   candidate alts {spot.shape[1]}")
-    print(f"{'week start':>18}  {'min':>6}  {'R2(log)':>8}  {'resid sd':>8}  {'max|res|':>8}  {'n>0.1%':>6}  top weights")
+    oos = f"  (quantities fitted on the first {a.fit_hours:g} h of each week; resid columns = rest of the week, out of sample)" \
+        if a.fit_hours > 0 else ""
+    print(f"{'week start':>18}  {'min':>6}  {'R2(log)':>8}  {'resid sd':>8}  {'max|res|':>8}  {'n>0.1%':>6}  top weights{oos}")
     for w in np.unique(wk):
         m = (wk == w)
         t0 = ANCHOR + w * WEEK
@@ -247,13 +260,16 @@ def cmd_reconstruct(a) -> int:
         cols = [c for c in ratios.columns if ratios.loc[sel, c].notna().mean() > 0.99]
         if sel.sum() < 1000 or not cols:
             continue
-        R = ratios.loc[sel, cols].ffill().bfill().to_numpy()
-        y = idx[sel].to_numpy()
+        fsel = sel.copy()
+        if a.fit_hours > 0:
+            fsel &= idx.index < t0 + pd.Timedelta(minutes=a.settle_min) + pd.Timedelta(hours=a.fit_hours)
+        R = ratios.loc[fsel, cols].ffill().bfill().to_numpy()
+        y = idx[fsel].to_numpy()
         q = nnls(R, y)
         Rall = ratios.loc[m, cols].ffill().bfill().to_numpy()
         fit = Rall @ q
         res = 1e4 * np.log(idx[m].to_numpy() / fit)
-        res_s = res[settle[m]]
+        res_s = res[(sel & ~fsel)[m]] if a.fit_hours > 0 else res[settle[m]]
         contrib = q * R.mean(axis=0)
         wts = contrib / contrib.sum()
         order = np.argsort(-wts)
@@ -264,7 +280,10 @@ def cmd_reconstruct(a) -> int:
         for i, c in enumerate(cols):
             if q[i] > 0:
                 rows.append({"week": int(w), "week_start": t0, "asset": c, "q": q[i], "weight": wts[i]})
-        fits.append(pd.DataFrame({"fit": fit, "resid_bp": res}, index=idx.index[m]))
+        fr = pd.DataFrame({"fit": fit, "resid_bp": res}, index=idx.index[m])
+        if a.fit_hours > 0:
+            fr.loc[~(sel & ~fsel)[m], "resid_bp"] = np.nan          # summary over out-of-sample minutes only
+        fits.append(fr)
     W = pd.DataFrame(rows)
     W.to_csv(root / "recon_weights.csv", index=False)
     F = pd.concat(fits)
@@ -345,6 +364,19 @@ def trades_z(s, carry_cum, lo, hi, W, k, timeout):
     return np.array(res) if res else np.zeros((0, 4))
 
 
+def pick_and_run(s, carry_cum, lo_tr, hi_tr, lo_te, hi_te, grid_p, timeout, min_tr):
+    """Choose the cell with the best mean (gross + carry) on [lo_tr, hi_tr) among cells with >= min_tr trades,
+    then trade it unchanged on [lo_te, hi_te). Costs are constant per trade, so the choice does not depend on them."""
+    best, bv = None, -np.inf
+    for Wn, k in grid_p:
+        t = trades_z(s, carry_cum, lo_tr, hi_tr, Wn, k, timeout)
+        if len(t) >= min_tr and (t[:, 1] + t[:, 2]).mean() > bv:
+            best, bv = (Wn, k), (t[:, 1] + t[:, 2]).mean()
+    if best is None:
+        return None, np.zeros((0, 4))
+    return best, trades_z(s, carry_cum, lo_te, hi_te, *best, timeout)
+
+
 def cmd_ladder(a) -> int:
     root = Path(a.data).expanduser()
     idx, perp, spot = load_market(root)
@@ -354,6 +386,7 @@ def cmd_ladder(a) -> int:
     btc = spot["BTC"]
     n = len(grid)
     cut = int(n * a.train)
+    days_te = (n - cut) / 1440
     hs = {k: float(v) for k, v in (x.split("=") for x in a.hs_map.split(","))} if a.hs_map else {}
 
     def hs_of(asset):
@@ -366,44 +399,49 @@ def cmd_ladder(a) -> int:
     lp = np.log(perp.to_numpy())
     li = np.log(idx.to_numpy())
     print(f"BTCDOMUSDT perp vs hedges: {n:,} minutes {grid[0]} .. {grid[-1]}; train {grid[0].date()}..{grid[cut].date()}, "
-          f"test ..{grid[-1].date()}")
-    print(f"costs: fees perp {a.fee}/leg-fill, BTCDOM half-spread {a.hs_dom}, BTC {a.hs_btc}, majors {a.hs_major}, "
-          f"other alts {a.hs_alt} bp; maker execution: {a.maker}\n")
+          f"test ..{grid[-1].date()} ({days_te:.0f} days)")
+    print(f"half-spreads (bp): BTCDOM {a.hs_dom}, BTC {a.hs_btc}, ETH/XRP/BNB/SOL/DOGE {a.hs_major}, other alts {a.hs_alt}\n")
 
+    def basket(K):
+        level = np.full(n, np.nan)
+        alt_w = {}
+        for w, g in W.groupby("week"):
+            m = wk == w
+            if not m.any():
+                continue
+            g = g.sort_values("weight", ascending=False).head(K)
+            lv = np.zeros(m.sum())
+            for _, r in g.iterrows():
+                if r.asset in spot:
+                    lv += r.q * (btc[m] / spot[r.asset][m]).to_numpy()
+            level[m] = lv
+            tot = g.weight.sum()
+            for _, r in g.iterrows():
+                alt_w.setdefault(r.asset, np.zeros(n))[m] = r.weight / tot
+        return chained_log(level, wk), alt_w
+
+    ks = [int(x) for x in a.ks.split(",")]
     hedges = []
-    for K in [int(x) for x in a.ks.split(",")] + [0]:     # 0 = official index
-        if K == 0:
-            name, lb, alt_w = "index (official)", li.copy(), None
-            ncomp = W.groupby("week").asset.count().median()
-        else:
-            level = np.full(n, np.nan)
-            alt_w = {}
-            for w, g in W.groupby("week"):
-                m = wk == w
-                if not m.any():
-                    continue
-                g = g.sort_values("weight", ascending=False).head(K)
-                lv = np.zeros(m.sum())
-                for _, r in g.iterrows():
-                    if r.asset in spot:
-                        lv += r.q * (btc[m] / spot[r.asset][m]).to_numpy()
-                level[m] = lv
-                tot = g.weight.sum()
-                for _, r in g.iterrows():
-                    alt_w.setdefault(r.asset, np.zeros(n))[m] = r.weight / tot
-            lb = chained_log(level, wk)
-            name, ncomp = f"top-{K}", K
-        hedges.append((name, ncomp, lb, alt_w))
+    for K in ks:
+        lb, alt_w = basket(K)
+        hedges.append((f"top-{K}", K, lb, alt_w, None))
+    full_w = hedges[-1][3]                                   # the index is replicated with the largest basket
+    hedges.append(("index (last price)", ks[-1], li.copy(), full_w, 1.0))
+    prem_path = root / "premium.csv.gz"
+    if prem_path.exists():
+        prem = _read_gz(prem_path, "close").reindex(grid).ffill(limit=5).to_numpy()
+        hedges.append(("index (impact px)", ks[-1], lp - np.log1p(prem), full_w, 1.0))
 
-    summary = []
-    for name, ncomp, lb, alt_w in hedges:
-        ok = np.isfinite(lb) & np.isfinite(lp)
+    grid_p = [(Wn, k) for Wn in (60, 240, 1440) for k in (2.0, 2.5, 3.0)]
+    months = grid.tz_convert(None).to_period("M")
+    mlist = months.unique()
+    track, edge, scen, stab, permonth = [], [], [], [], {}
+    for name, ncomp, lb, alt_w, beta_fixed in hedges:
         rx, ry = np.diff(lp[:cut][::15]), np.diff(lb[:cut][::15])
         good = np.isfinite(rx) & np.isfinite(ry)
-        beta = 1.0 if name.startswith("index") else np.cov(rx[good], ry[good])[0, 1] / ry[good].var()
+        beta = beta_fixed if beta_fixed else np.cov(rx[good], ry[good])[0, 1] / ry[good].var()
         s = (lp - beta * lb) * 1e4
         s = s - np.nanmean(s[:cut])
-        s[~ok] = np.nan
         s = pd.Series(s).ffill().bfill().to_numpy()
         r2 = {}
         for h in (1, 60, 1440):
@@ -413,106 +451,105 @@ def cmd_ladder(a) -> int:
         drift = {h: np.nanstd(s[h:] - s[:-h]) for h in (60, 1440, 10080) if h < n}
         hl1, t1 = half_life(s[:cut], 1)
         hl60, t60 = half_life(s[:cut], 60)
-        hl60t, t60t = half_life(s[cut:], 60)
+        _, t60t = half_life(s[cut:], 60)
+        track.append({"hedge": name, "legs": 1 + ncomp, "beta": beta, "R2_1m": r2[1], "R2_1h": r2[60],
+                      "R2_1d": r2[1440], "drift_1h": drift.get(60), "drift_1d": drift.get(1440),
+                      "drift_1w": drift.get(10080), "HL_1m_min": hl1, "DF_1m": t1, "HL_1h_min": hl60,
+                      "DF_1h": t60, "DF_1h_test": t60t})
 
-        # carry per minute for a LONG spread (long perp, short beta * basket): long perp pays f_dom;
-        # short basket = short beta BTC (receives f_btc), long beta alts (pays f_alt)
-        carry = f_dom.copy()
-        if alt_w is not None:
-            carry = carry - beta * f_btc
-            for c, wv in alt_w.items():
-                carry = carry + beta * wv * f_alt.get(c, np.zeros(n))
+        # carry of a LONG spread: long perp pays f_dom; short beta*basket = short BTC (receives f_btc),
+        # long alts (pay f_alt)
+        carry = f_dom - beta * f_btc
+        for c, wv in alt_w.items():
+            carry = carry + beta * wv * f_alt.get(c, np.zeros(n))
         carry_cum = np.cumsum(carry)
 
-        # round-trip cost in bp of perp notional
-        legs_cost = 2 * (0 if a.maker else a.fee) + 2 * (a.hs_dom if not a.maker else -a.hs_dom * a.maker_capture)
-        if alt_w is None:
-            basket_hs = a.hs_btc + np.mean([hs_of(c) for c in W.asset.unique()])
-            n_legs = 1 + ncomp
-        else:
-            wmean = {c: np.nanmean(v[v > 0]) if (v > 0).any() else 0 for c, v in alt_w.items()}
-            tw = sum(wmean.values())
-            basket_hs = a.hs_btc + sum(wmean[c] / tw * hs_of(c) for c in wmean)
-            n_legs = 1 + ncomp
-        fee_b = 0 if a.maker else a.fee
-        hs_b = basket_hs if not a.maker else -basket_hs * a.maker_capture
-        cost = legs_cost + 2 * beta * (2 * fee_b + hs_b)
-
-        # pre-registered grid; choose on train, judge on test; plus monthly walk-forward
-        grid_p = [(Wn, k) for Wn in (60, 240, 1440) for k in (2.0, 2.5, 3.0)]
-        best, best_net = None, -np.inf
-        res_tr = {}
-        for Wn, k in grid_p:
-            t = trades_z(s, carry_cum, 0, cut, Wn, k, a.timeout_min)
-            if len(t) >= 20:
-                net = t[:, 1] + t[:, 2] - cost
-                res_tr[(Wn, k)] = net.mean()
-                if net.mean() > best_net:
-                    best, best_net = (Wn, k), net.mean()
-        if best is None:
-            best = grid_p[0]
-        tt = trades_z(s, carry_cum, cut, n, *best, a.timeout_min)
-        net_te = tt[:, 1] + tt[:, 2] - cost if len(tt) else np.array([])
-        # monthly walk-forward: each month uses the best cell of the previous two months
-        months = grid.tz_convert(None).to_period("M")
-        mlist = months.unique()
-        wf = []
+        best, tt = pick_and_run(s, carry_cum, 0, cut, cut, n, grid_p, a.timeout_min, 20)
+        ge = tt[:, 1] + tt[:, 2] if len(tt) else np.array([])
+        wf, wf_m = [], {}
         for mi in range(2, len(mlist)):
             tr = np.where((months >= mlist[mi - 2]) & (months <= mlist[mi - 1]))[0]
             te = np.where(months == mlist[mi])[0]
-            bb, bn = None, -np.inf
-            for Wn, k in grid_p:
-                t = trades_z(s, carry_cum, tr[0], tr[-1], Wn, k, a.timeout_min)
-                if len(t) >= 10 and (t[:, 1] + t[:, 2] - cost).mean() > bn:
-                    bb, bn = (Wn, k), (t[:, 1] + t[:, 2] - cost).mean()
-            if bb:
-                t = trades_z(s, carry_cum, te[0], te[-1], *bb, a.timeout_min)
-                if len(t):
-                    wf.append(t[:, 1] + t[:, 2] - cost)
+            _, t = pick_and_run(s, carry_cum, tr[0], tr[-1], te[0], te[-1], grid_p, a.timeout_min, 10)
+            if len(t):
+                wf.append(t[:, 1] + t[:, 2])
+                wf_m[str(mlist[mi])] = (t[:, 1] + t[:, 2]).mean()
         wf = np.concatenate(wf) if wf else np.array([])
-        gross_te = tt[:, 1].mean() if len(tt) else np.nan
-        summary.append({
-            "hedge": name, "legs": n_legs, "beta": beta, "R2_1m": r2[1], "R2_1h": r2[60], "R2_1d": r2[1440],
-            "drift_1h": drift.get(60), "drift_1d": drift.get(1440), "drift_1w": drift.get(10080),
-            "HL_1m_min": hl1, "DF_1m": t1, "HL_1h_min": hl60, "DF_1h": t60, "DF_1h_test": t60t,
-            "cost_rt": cost, "rule_W": best[0], "rule_k": best[1], "test_n": len(tt), "test_gross": gross_te,
-            "test_carry": tt[:, 2].mean() if len(tt) else np.nan, "test_net": net_te.mean() if len(tt) else np.nan,
-            "test_t": tstat(net_te) if len(tt) else np.nan,
-            "test_CI95": "%+.1f..%+.1f" % boot_ci(net_te) if len(tt) >= 5 else "-",
-            "test_hold_med": np.median(tt[:, 3]) if len(tt) else np.nan,
-            "WF_n": len(wf), "WF_net": wf.mean() if len(wf) else np.nan, "WF_t": tstat(wf) if len(wf) else np.nan,
-        })
+        permonth[name] = wf_m
+        edge.append({"hedge": name, "rule": f"W{best[0]} k{best[1]}" if best else "-", "test_n": len(tt),
+                     "per_day": len(tt) / days_te, "gross": tt[:, 1].mean() if len(tt) else np.nan,
+                     "carry": tt[:, 2].mean() if len(tt) else np.nan, "edge_test": ge.mean() if len(ge) else np.nan,
+                     "t_test": tstat(ge) if len(ge) else np.nan,
+                     "CI95": "%+.1f..%+.1f" % boot_ci(ge) if len(ge) >= 5 else "-",
+                     "hold_med": np.median(tt[:, 3]) if len(tt) else np.nan,
+                     "WF_n": len(wf), "edge_WF": wf.mean() if len(wf) else np.nan, "t_WF": tstat(wf) if len(wf) else np.nan})
 
-    S = pd.DataFrame(summary)
+        # every cell on the test part: is the chosen one a lucky outlier?
+        row = {"hedge": name}
+        for Wn, k in grid_p:
+            t = trades_z(s, carry_cum, cut, n, Wn, k, a.timeout_min)
+            row[f"W{Wn}k{k}"] = f"{(t[:, 1] + t[:, 2]).mean():+.1f}({len(t)})" if len(t) else "-"
+        stab.append(row)
+
+        # cost scenarios (bp of perp notional per round trip)
+        wmean = {c: np.nanmean(v[v > 0]) for c, v in alt_w.items() if (v > 0).any()}
+        tw = sum(wmean.values())
+        hs_basket = a.hs_btc + sum(wmean[c] / tw * hs_of(c) for c in wmean)
+
+        def basket_cost(fee):
+            return 2 * beta * (2 * fee + hs_basket)
+
+        sc = [("taker all @%.2f" % a.fee, 2 * (a.fee + a.hs_dom) + basket_cost(a.fee))]
+        for bf in [float(x) for x in a.basket_fees.split(",")]:
+            sc.append((f"maker perp + taker basket @{bf:.2f}", basket_cost(bf)))
+        sc.append(("maker everywhere, fee 0", 0.0))
+        for sname, c in sc:
+            nt, nw = ge - c, wf - c
+            ok = (len(nt) >= 30 and len(nw) >= 30 and nt.mean() > 0 and tstat(nt) >= 2 and nw.mean() > 0
+                  and tstat(nw) >= 2)
+            scen.append({"hedge": name, "scenario": sname, "cost_rt": c,
+                         "net_test": nt.mean() if len(nt) else np.nan, "t_test": tstat(nt) if len(nt) else np.nan,
+                         "net_WF": nw.mean() if len(nw) else np.nan, "t_WF": tstat(nw) if len(nw) else np.nan,
+                         "verdict": "PASSES" if ok else "-"})
+
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 40)
     pd.set_option("display.float_format", lambda v: f"{v:8.2f}")
+    T, E, C = pd.DataFrame(track), pd.DataFrame(edge), pd.DataFrame(scen)
     print("1) how well each hedge tracks the BTCDOM perp (spread = ln perp - beta ln hedge, bp)")
-    print(S[["hedge", "legs", "beta", "R2_1m", "R2_1h", "R2_1d", "drift_1h", "drift_1d", "drift_1w",
-             "HL_1m_min", "DF_1m", "HL_1h_min", "DF_1h", "DF_1h_test"]].to_string(index=False))
-    print("   (Engle-Granger 5 % critical value with an estimated beta: -3.34; index row has beta = 1 fixed: -2.86)")
-    print("\n2) trading it: rule chosen on train (60 %), judged on test (40 %); monthly walk-forward (2 months -> next)")
-    print(S[["hedge", "legs", "cost_rt", "rule_W", "rule_k", "test_n", "test_gross", "test_carry", "test_net",
-             "test_t", "test_CI95", "test_hold_med", "WF_n", "WF_net", "WF_t"]].to_string(index=False))
-    print("   PASS = test_net > 0 and test_t >= 2 and WF_net > 0 and WF_t >= 2, with >= 30 trades in each")
-    for _, r in S.iterrows():
-        ok = (r.test_net > 0 and r.test_t >= 2 and r.WF_net > 0 and r.WF_t >= 2 and r.test_n >= 30 and r.WF_n >= 30)
-        print(f"   {r.hedge:18s} {'PASSES' if ok else 'does not pass'}")
-    S.to_csv(root / "ladder_summary.csv", index=False)
+    print(T.to_string(index=False))
+    print("   Engle-Granger 5 % critical value with an estimated beta: -3.34; index rows (beta = 1): -2.86")
+    print("\n2) edge BEFORE trading costs (gross + funding carry, bp per round trip of perp notional) = the break-even cost")
+    print("   rule chosen on train (60 %), judged on test (40 %); walk-forward: best cell of 2 months -> next month")
+    print(E.to_string(index=False))
+    print("\n3) after costs, per execution scenario (PASSES = net > 0 and t >= 2 on test AND walk-forward, >= 30 trades)")
+    print(C.to_string(index=False))
+    print("\n4) stability: test edge (bp) of every parameter cell, trades in brackets")
+    print(pd.DataFrame(stab).to_string(index=False))
+    print("\n5) walk-forward edge by month (bp per trade, before costs)")
+    print(pd.DataFrame(permonth).T.to_string())
 
-    # rebalance window: how the index-vs-perp spread behaves around Thursday 08:01
+    # capacity of the perp leg
+    pcsv = _read_csv_ts(root / "perp.csv")
+    if "volume" in pcsv:
+        dv = (pcsv.volume * pcsv.close).resample("1D").sum()
+        dv = dv[dv > 0]
+        print(f"\n6) BTCDOMUSDT perp traded value per day: median ${dv.median() / 1e6:.1f}m, "
+              f"10th pct ${dv.quantile(0.1) / 1e6:.1f}m, 90th pct ${dv.quantile(0.9) / 1e6:.1f}m")
+    pd.concat([T.set_index("hedge"), E.set_index("hedge")], axis=1).to_csv(root / "ladder_summary.csv")
+    C.to_csv(root / "ladder_costs.csv", index=False)
+
     b = (lp - li) * 1e4
-    t0s = [ANCHOR + w * WEEK for w in np.unique(wk)]
     win = []
-    for t0 in t0s:
-        i0 = np.searchsorted(grid.asi8, t0.value)
+    for w in np.unique(wk):
+        i0 = np.searchsorted(grid.asi8, (ANCHOR + w * WEEK).value)
         if 60 <= i0 < n - 60:
             win.append(b[i0 - 60:i0 + 60] - np.nanmedian(b[i0 - 60:i0]))
     if win:
         wv = np.nanmean(np.array(win), axis=0)
-        print(f"\n3) perp-index basis around the weekly rebalance ({len(win)} weeks), mean change vs the prior hour: "
+        print(f"\n7) perp-index basis around the weekly rebalance ({len(win)} weeks), mean change vs the prior hour: "
               + "  ".join(f"{m:+d}m {wv[60 + m]:+.2f}" for m in (-30, -5, 0, 1, 5, 15, 30, 59)))
-    print(f"\nsaved {root / 'ladder_summary.csv'}")
+    print(f"\nsaved {root / 'ladder_summary.csv'} and ladder_costs.csv")
     return 0
 
 
@@ -575,6 +612,9 @@ def main() -> int:
     def common(p):
         p.add_argument("--data", default="~/hma_data/btcdom")
         p.add_argument("--settle-min", type=int, default=30, help="minutes after a rebalance excluded from the fit")
+        p.add_argument("--fit-hours", type=float, default=0.0,
+                       help="fit each week's quantities on its first N hours only (0 = whole week); "
+                            "the rest of the week is then out of sample")
 
     def ladder_args(p):
         p.add_argument("--ks", default="1,3,5,10,20")
@@ -585,9 +625,8 @@ def main() -> int:
         p.add_argument("--hs-major", type=float, default=0.5, help="ETH XRP BNB SOL DOGE half-spread, bp")
         p.add_argument("--hs-alt", type=float, default=1.0, help="other alts half-spread, bp")
         p.add_argument("--hs-map", default="", help="per-asset half-spreads, e.g. ETH=0.1,TON=3")
-        p.add_argument("--maker", action="store_true", help="passive on every leg: no fee, earn part of the spread")
-        p.add_argument("--maker-capture", type=float, default=0.0,
-                       help="with --maker: share of the half-spread earned (0 = fills at the touch, no edge)")
+        p.add_argument("--basket-fees", default="1.76,1.0,0.5",
+                       help="taker fees for the basket legs in the 'maker perp + taker basket' scenarios, bp")
         p.add_argument("--timeout-min", type=int, default=2880)
 
     d = sub.add_parser("download")
@@ -595,6 +634,7 @@ def main() -> int:
     d.add_argument("--days", type=int, default=180)
     d.add_argument("--alts", default=ALTS)
     d.add_argument("--workers", type=int, default=4)
+    d.add_argument("--only-premium", action="store_true", help="only the BTCDOMUSDT premium index klines")
     r = sub.add_parser("reconstruct")
     common(r)
     lad = sub.add_parser("ladder")
@@ -605,6 +645,7 @@ def main() -> int:
     al.add_argument("--days", type=int, default=180)
     al.add_argument("--alts", default=ALTS)
     al.add_argument("--workers", type=int, default=4)
+    al.add_argument("--only-premium", action="store_true")
     ladder_args(al)
     st = sub.add_parser("selftest")
     common(st)
