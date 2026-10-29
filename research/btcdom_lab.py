@@ -342,19 +342,25 @@ def funding_minutes(path: Path, grid: pd.DatetimeIndex) -> np.ndarray:
     return out
 
 
+MODE = "revert"
+
+
 def trades_z(s, carry_cum, lo, hi, W, k, timeout):
+    """revert:   enter against a |z| >= k move, exit when z crosses its rolling mean (or at the timeout)
+       momentum: enter WITH a |z| >= k move, hold for the timeout (trend-following control)."""
     ser = pd.Series(s)
     m = ser.rolling(W, min_periods=W).mean().shift(1).to_numpy()
     sd = ser.rolling(W, min_periods=W).std().shift(1).to_numpy()
-    z = (s - m) / sd
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = (s - m) / sd
     res, i = [], max(lo, W)
     while i < hi - 2:
         if np.isfinite(z[i]) and abs(z[i]) >= k:
-            d = -np.sign(z[i])
+            d = -np.sign(z[i]) if MODE == "revert" else np.sign(z[i])
             e = j = i + 1
             while j < hi - 2 and j - e < timeout:
                 j += 1
-                if np.isfinite(z[j]) and np.sign(z[j]) != np.sign(z[i]):
+                if MODE == "revert" and np.isfinite(z[j]) and np.sign(z[j]) != np.sign(z[i]):
                     break
             x = j + 1
             res.append((e, d * (s[x] - s[e]), -d * (carry_cum[x] - carry_cum[e]), x - e))
@@ -378,6 +384,8 @@ def pick_and_run(s, carry_cum, lo_tr, hi_tr, lo_te, hi_te, grid_p, timeout, min_
 
 
 def cmd_ladder(a) -> int:
+    global MODE
+    MODE = a.mode
     root = Path(a.data).expanduser()
     idx, perp, spot = load_market(root)
     W = pd.read_csv(root / "recon_weights.csv")
@@ -432,7 +440,11 @@ def cmd_ladder(a) -> int:
         prem = _read_gz(prem_path, "close").reindex(grid).ffill(limit=5).to_numpy()
         hedges.append(("index (impact px)", ks[-1], lp - np.log1p(prem), full_w, 1.0))
 
-    grid_p = [(Wn, k) for Wn in (60, 240, 1440) for k in (2.0, 2.5, 3.0)]
+    grid_p = [(int(Wn), float(k)) for Wn in a.windows.split(",") for k in a.zk.split(",")]
+    if a.rows:
+        keep = [x.strip() for x in a.rows.split(",")]
+        hedges = [h for h in hedges if any(h[0].startswith(k) for k in keep)]
+    print(f"mode {MODE}; z-score windows {a.windows} min, entry |z| {a.zk}; timeout {a.timeout_min} min\n")
     months = grid.tz_convert(None).to_period("M")
     mlist = months.unique()
     track, edge, scen, stab, permonth = [], [], [], [], {}
@@ -464,13 +476,14 @@ def cmd_ladder(a) -> int:
             carry = carry + beta * wv * f_alt.get(c, np.zeros(n))
         carry_cum = np.cumsum(carry)
 
-        best, tt = pick_and_run(s, carry_cum, 0, cut, cut, n, grid_p, a.timeout_min, 20)
+        best, tt = pick_and_run(s, carry_cum, 0, cut, cut, n, grid_p, a.timeout_min, a.min_train_trades)
         ge = tt[:, 1] + tt[:, 2] if len(tt) else np.array([])
         wf, wf_m = [], {}
         for mi in range(2, len(mlist)):
             tr = np.where((months >= mlist[mi - 2]) & (months <= mlist[mi - 1]))[0]
             te = np.where(months == mlist[mi])[0]
-            _, t = pick_and_run(s, carry_cum, tr[0], tr[-1], te[0], te[-1], grid_p, a.timeout_min, 10)
+            _, t = pick_and_run(s, carry_cum, tr[0], tr[-1], te[0], te[-1], grid_p, a.timeout_min,
+                                max(3, a.min_train_trades // 2))
             if len(t):
                 wf.append(t[:, 1] + t[:, 2])
                 wf_m[str(mlist[mi])] = (t[:, 1] + t[:, 2]).mean()
@@ -499,7 +512,8 @@ def cmd_ladder(a) -> int:
         def basket_cost(fee):
             return 2 * beta * (2 * fee + hs_basket)
 
-        sc = [("taker all @%.2f" % a.fee, 2 * (a.fee + a.hs_dom) + basket_cost(a.fee))]
+        perp_hs = 0.0 if "impact" in name else a.hs_dom          # impact prices already pay the perp spread
+        sc = [("taker all @%.2f" % a.fee, 2 * (a.fee + perp_hs) + basket_cost(a.fee))]
         for bf in [float(x) for x in a.basket_fees.split(",")]:
             sc.append((f"maker perp + taker basket @{bf:.2f}", basket_cost(bf)))
         sc.append(("maker everywhere, fee 0", 0.0))
@@ -628,6 +642,11 @@ def main() -> int:
         p.add_argument("--basket-fees", default="1.76,1.0,0.5",
                        help="taker fees for the basket legs in the 'maker perp + taker basket' scenarios, bp")
         p.add_argument("--timeout-min", type=int, default=2880)
+        p.add_argument("--windows", default="60,240,1440", help="z-score windows, minutes")
+        p.add_argument("--zk", default="2,2.5,3", help="entry thresholds |z|")
+        p.add_argument("--mode", choices=["revert", "momentum"], default="revert")
+        p.add_argument("--min-train-trades", type=int, default=20)
+        p.add_argument("--rows", default="", help="only these hedges, e.g. 'top-1,top-5,index'")
 
     d = sub.add_parser("download")
     common(d)
