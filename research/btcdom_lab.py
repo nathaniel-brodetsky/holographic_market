@@ -124,19 +124,25 @@ def _rest_funding(sym: str, start: int, end: int) -> pd.DataFrame | None:
 
 def _series(market: str, sym: str, start: int, end: int, kind: str = "klines") -> pd.DataFrame | None:
     """Complete months from bulk files, the rest from REST."""
-    first = pd.Timestamp(start, unit="ms", tz="UTC")
-    this_month = pd.Timestamp(end, unit="ms", tz="UTC").to_period("M").to_timestamp().tz_localize("UTC")
-    months = pd.date_range(first.to_period("M").to_timestamp(), this_month, freq="MS", tz="UTC")[:-1]
+    epoch = pd.Timestamp("1970-01-01")                            # all naive UTC: no timezone arithmetic
+
+    def ms(t):
+        return int((t - epoch) // pd.Timedelta(milliseconds=1))
+
+    first = epoch + pd.Timedelta(milliseconds=start)
+    last = epoch + pd.Timedelta(milliseconds=end)
+    this_month = pd.Timestamp(year=last.year, month=last.month, day=1)
+    first_month = pd.Timestamp(year=first.year, month=first.month, day=1)
+    months = pd.date_range(first_month, this_month, freq="MS")[:-1]
     parts = []
     for m in months:
         part = _bulk_klines(market, sym, m) if kind == "klines" else _bulk_funding(sym, m)
         if part is None:                                          # bulk missing -> REST for that month
-            m_end = int((m + pd.offsets.MonthBegin(1)).timestamp() * 1000)
-            part = (_rest_klines(market, sym, int(m.timestamp() * 1000), m_end) if kind == "klines"
-                    else _rest_funding(sym, int(m.timestamp() * 1000), m_end))
+            m_end = ms(m + pd.offsets.MonthBegin(1))
+            part = (_rest_klines(market, sym, ms(m), m_end) if kind == "klines" else _rest_funding(sym, ms(m), m_end))
         if part is not None:
             parts.append(part)
-    tail_start = int(this_month.timestamp() * 1000)
+    tail_start = ms(this_month)
     tail = (_rest_klines(market, sym, tail_start, end) if kind == "klines" else _rest_funding(sym, tail_start, end))
     if tail is not None:
         parts.append(tail)
@@ -448,7 +454,7 @@ def cmd_ladder(a) -> int:
         tt = trades_z(s, carry_cum, cut, n, *best, a.timeout_min)
         net_te = tt[:, 1] + tt[:, 2] - cost if len(tt) else np.array([])
         # monthly walk-forward: each month uses the best cell of the previous two months
-        months = grid.to_period("M")
+        months = grid.tz_convert(None).to_period("M")
         mlist = months.unique()
         wf = []
         for mi in range(2, len(mlist)):
