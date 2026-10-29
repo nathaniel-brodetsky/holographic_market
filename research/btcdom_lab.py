@@ -443,7 +443,7 @@ def cmd_ladder(a) -> int:
     grid_p = [(int(Wn), float(k)) for Wn in a.windows.split(",") for k in a.zk.split(",")]
     if a.rows:
         keep = [x.strip() for x in a.rows.split(",")]
-        hedges = [h for h in hedges if any(h[0].startswith(k) for k in keep)]
+        hedges = [h for h in hedges if any(h[0] == k or (k == "index" and h[0].startswith("index")) for k in keep)]
     print(f"mode {MODE}; z-score windows {a.windows} min, entry |z| {a.zk}; timeout {a.timeout_min} min\n")
     months = grid.tz_convert(None).to_period("M")
     mlist = months.unique()
