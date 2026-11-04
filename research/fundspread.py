@@ -85,9 +85,19 @@ def _resolve(e, base: str, spot: bool) -> tuple[str | None, float]:
     return None, 1.0
 
 
-def _ohlcv(e, sym: str, since: int) -> pd.DataFrame:
-    calls = int((e.milliseconds() - since) / (HOUR * 100)) + 10
-    rows = _retry(e.fetch_ohlcv, sym, "1h", since, None, {"paginate": True, "paginationCalls": calls})
+def _ohlcv(e, sym: str, since: int, venue: str = "") -> pd.DataFrame:
+    now = e.milliseconds()
+    if venue == "gate":                                       # Gate serves only the last 10,000 candles per interval
+        since = max(since, now - 9_900 * HOUR)
+    if venue == "htx":                                        # HTX ignores from/to when a size is sent: walk windows
+        rows, t = [], since
+        while t < now:
+            end = min(t + 1_999 * HOUR, now)
+            rows += _retry(e.fetch_ohlcv, sym, "1h", t, None, {"until": end}) or []
+            t = end + 1
+    else:
+        calls = int((now - since) / (HOUR * 100)) + 10
+        rows = _retry(e.fetch_ohlcv, sym, "1h", since, None, {"paginate": True, "paginationCalls": calls})
     df = pd.DataFrame(rows or [], columns=["ts", "o", "h", "l", "close", "vol"])
     return df[["ts", "close", "vol"]].drop_duplicates("ts").sort_values("ts")
 
@@ -144,25 +154,40 @@ def cmd_download(a) -> int:
             if sym is None:
                 lines.append(" ".join(msg + ["no perp"]))
                 continue
-            try:
-                if not (a.skip_existing and (d / f"{b}_perp1h.csv.gz").exists()):
-                    k = _ohlcv(e, sym, since)
-                    k["close"] = k.close / mult
-                    k.to_csv(d / f"{b}_perp1h.csv.gz", index=False)
-                    msg.append(f"perp {len(k):,} h")
-                if not (a.skip_existing and (d / f"{b}_funding.csv.gz").exists()):
-                    f = _funding(e, venue, sym, since)
-                    f.to_csv(d / f"{b}_funding.csv.gz", index=False)
-                    first = pd.to_datetime(f.ts.min(), unit="ms").date() if len(f) else "-"
-                    msg.append(f"funding {len(f):,} from {first}")
-                if es is not None:
-                    ssym, _ = _resolve(es, b, spot=True)
-                    if ssym:
-                        s = _ohlcv(es, ssym, since)
-                        s.to_csv(d / f"{b}_spot1h.csv.gz", index=False)
-                        msg.append(f"spot {len(s):,} h")
-            except Exception as err:                           # noqa: BLE001
-                msg.append(f"ERROR {type(err).__name__}: {str(err)[:80]}")
+            def step(label, fn):
+                try:
+                    fn()
+                except Exception as err:                       # noqa: BLE001
+                    msg.append(f"{label} ERROR {type(err).__name__}: {str(err)[:100]}")
+
+            def perp():
+                if a.skip_existing and (d / f"{b}_perp1h.csv.gz").exists():
+                    return
+                k = _ohlcv(e, sym, since, venue)
+                k["close"] = k.close / mult
+                k.to_csv(d / f"{b}_perp1h.csv.gz", index=False)
+                first = pd.to_datetime(k.ts.min(), unit="ms").date() if len(k) else "-"
+                msg.append(f"perp {len(k):,} h from {first}")
+
+            def funding():
+                if a.skip_existing and (d / f"{b}_funding.csv.gz").exists():
+                    return
+                f = _funding(e, venue, sym, since)
+                f.to_csv(d / f"{b}_funding.csv.gz", index=False)
+                first = pd.to_datetime(f.ts.min(), unit="ms").date() if len(f) else "-"
+                msg.append(f"funding {len(f):,} from {first}")
+
+            def spot():
+                ssym, _ = _resolve(es, b, spot=True)
+                if ssym:
+                    sp = _ohlcv(es, ssym, since, venue)
+                    sp.to_csv(d / f"{b}_spot1h.csv.gz", index=False)
+                    msg.append(f"spot {len(sp):,} h")
+
+            step("perp", perp)
+            step("funding", funding)
+            if es is not None:
+                step("spot", spot)
             lines.append(" ".join(msg))
             print("  " + lines[-1], flush=True)
         return f"{venue}: done ({len(lines)} symbols)"
