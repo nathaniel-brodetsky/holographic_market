@@ -105,6 +105,8 @@ def _ohlcv(e, sym: str, since: int, venue: str = "") -> pd.DataFrame:
 def _funding(e, venue: str, sym: str, since: int) -> pd.DataFrame:
     now = e.milliseconds()
     out: list = []
+    if venue == "gate":                                       # Gate serves funding for the last 180 days only
+        since = max(since, now - 179 * 24 * HOUR)
     if venue in ("binance", "bybit", "gate", "kucoin"):
         cap = {"binance": 1000, "bybit": 200, "gate": 1000, "kucoin": 100}[venue]
         t, win = since, cap * HOUR                            # a window can never hold more than `cap` hourly prints
