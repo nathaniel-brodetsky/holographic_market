@@ -20,6 +20,9 @@ fundspread.py -- funding trades where "both legs get paid", on public data (ccxt
   python research/fundspread.py coverage
   python research/fundspread.py backtest --fee-maker 2 --fee-taker 5 --slip-bp 2
   python research/fundspread.py carry --venues binance,bybit
+  python research/fundspread.py verify                       # data integrity, cross-venue sanity, accounting
+  python research/fundspread.py robust                       # one configuration under every stress
+  python research/fundspread.py download --only-mark         # mark-price candles, for the gap check in `robust`
   python research/fundspread.py selftest
 
 The forecast of the next funding is the last print (live trading would use the venue's predicted rate).
@@ -85,19 +88,20 @@ def _resolve(e, base: str, spot: bool) -> tuple[str | None, float]:
     return None, 1.0
 
 
-def _ohlcv(e, sym: str, since: int, venue: str = "") -> pd.DataFrame:
+def _ohlcv(e, sym: str, since: int, venue: str = "", price: str | None = None) -> pd.DataFrame:
     now = e.milliseconds()
+    extra = {"price": price} if price else {}
     if venue == "gate":                                       # Gate serves only the last 10,000 candles per interval
         since = max(since, now - 9_900 * HOUR)
     if venue == "htx":                                        # HTX ignores from/to when a size is sent: walk windows
         rows, t = [], since
         while t < now:
             end = min(t + 1_999 * HOUR, now)
-            rows += _retry(e.fetch_ohlcv, sym, "1h", t, None, {"until": end}) or []
+            rows += _retry(e.fetch_ohlcv, sym, "1h", t, None, {"until": end, **extra}) or []
             t = end + 1
     else:
         calls = int((now - since) / (HOUR * 100)) + 10
-        rows = _retry(e.fetch_ohlcv, sym, "1h", since, None, {"paginate": True, "paginationCalls": calls})
+        rows = _retry(e.fetch_ohlcv, sym, "1h", since, None, {"paginate": True, "paginationCalls": calls, **extra})
     df = pd.DataFrame(rows or [], columns=["ts", "o", "h", "l", "close", "vol"])
     return df[["ts", "close", "vol"]].drop_duplicates("ts").sort_values("ts")
 
@@ -179,6 +183,15 @@ def cmd_download(a) -> int:
                 first = pd.to_datetime(f.ts.min(), unit="ms").date() if len(f) else "-"
                 msg.append(f"funding {len(f):,} from {first}")
 
+            def mark():
+                if a.skip_existing and (d / f"{b}_mark1h.csv.gz").exists():
+                    return
+                k = _ohlcv(e, sym, since, venue, price="mark")
+                k["close"] = k.close / mult
+                k.to_csv(d / f"{b}_mark1h.csv.gz", index=False)
+                first = pd.to_datetime(k.ts.min(), unit="ms").date() if len(k) else "-"
+                msg.append(f"mark {len(k):,} h from {first}")
+
             def spot():
                 ssym, _ = _resolve(es, b, spot=True)
                 if ssym:
@@ -186,8 +199,11 @@ def cmd_download(a) -> int:
                     sp.to_csv(d / f"{b}_spot1h.csv.gz", index=False)
                     msg.append(f"spot {len(sp):,} h")
 
-            step("perp", perp)
-            step("funding", funding)
+            if not a.only_mark:
+                step("perp", perp)
+                step("funding", funding)
+            if a.mark or a.only_mark:
+                step("mark", mark)
             if es is not None:
                 step("spot", spot)
             lines.append(" ".join(msg))
@@ -315,8 +331,11 @@ def _core(s, z, gfc, fpay, valid, entry, exitb, gapmode, cost, allow_pos, allow_
     return pnl, t_in[:n], t_out[:n], dirs[:n], fund[:n], gap[:n], mae[:n]
 
 
-def _pair_inputs(root: Path, base: str, vG: str, vL: str, kindL: str = "perp1h", fundL: bool = True):
-    pG = _read(root / vG / f"{base}_perp1h.csv.gz", "close")
+def _pair_inputs(root: Path, base: str, vG: str, vL: str, kindL: str = "perp1h", fundL: bool = True,
+                 kindG: str = "perp1h"):
+    if kindG == "mark1h" and kindL == "perp1h":
+        kindL = "mark1h"
+    pG = _read(root / vG / f"{base}_{kindG}.csv.gz", "close")
     pL = _read(root / vL / f"{base}_{kindL}.csv.gz", "close")
     if not len(pG) or not len(pL):
         return None
@@ -325,8 +344,14 @@ def _pair_inputs(root: Path, base: str, vG: str, vL: str, kindL: str = "perp1h",
     if hi - lo < pd.Timedelta(days=30):
         return None
     grid = pd.date_range(lo, hi, freq="h")
-    PG, okG = _price(root / vG / f"{base}_perp1h.csv.gz", grid)
+    PG, okG = _price(root / vG / f"{base}_{kindG}.csv.gz", grid)
     PL, okL = _price(root / vL / f"{base}_{kindL}.csv.gz", grid)
+    volG = _read(root / vG / f"{base}_perp1h.csv.gz", "vol")
+    volL = _read(root / vL / f"{base}_{'spot1h' if kindL == 'spot1h' else 'perp1h'}.csv.gz", "vol")
+    volG = (volG.groupby(volG.index.floor("h")).last().reindex(grid).fillna(0).to_numpy() if len(volG)
+            else np.zeros(len(grid)))
+    volL = (volL.groupby(volL.index.floor("h")).last().reindex(grid).fillna(0).to_numpy() if len(volL)
+            else np.zeros(len(grid)))
     payG, fcG, frG = _funding_frame(_read(root / vG / f"{base}_funding.csv.gz", "rate"), grid)
     if fundL:
         payL, fcL, frL = _funding_frame(_read(root / vL / f"{base}_funding.csv.gz", "rate"), grid)
@@ -342,7 +367,8 @@ def _pair_inputs(root: Path, base: str, vG: str, vL: str, kindL: str = "perp1h",
     gfc = np.nan_to_num(fcG - fcL)
     fpay = payG - payL
     return {"grid": grid, "s": s, "z": z, "gfc": gfc, "fpay": fpay, "valid": valid, "PG": PG, "PL": PL,
-            "payG": payG, "cover": float(valid.mean())}
+            "payG": payG, "cover": float(valid.mean()), "okG": okG, "okL": okL, "volG": volG, "volL": volL,
+            "valid_days": float(valid.sum() / 24)}
 
 
 def _leg_moves(PG, PL, t_in, t_out, dirs):
@@ -566,6 +592,264 @@ def cmd_coverage(a) -> int:
 
 
 # ── selftest ───────────────────────────────────────────────────────────────────
+# ── verification ───────────────────────────────────────────────────────────────
+def cmd_verify(a) -> int:
+    """Data integrity per venue and symbol, cross-venue sanity against Binance, and the P&L accounting identity."""
+    root = Path(a.data).expanduser()
+    venues = sorted(p.name for p in root.iterdir() if p.is_dir())
+    now = pd.Timestamp.utcnow().tz_localize(None)
+    rows = []
+    for b in _bases(a):
+        ref = _read(root / "binance" / f"{b}_perp1h.csv.gz", "close")
+        ref_h = ref.groupby(ref.index.floor("h")).last() if len(ref) else ref
+        ref_f = _read(root / "binance" / f"{b}_funding.csv.gz", "rate")
+        for v in venues:
+            k = _read(root / v / f"{b}_perp1h.csv.gz", "close")
+            vol = _read(root / v / f"{b}_perp1h.csv.gz", "vol")
+            f = _read(root / v / f"{b}_funding.csv.gz", "rate")
+            m = _read(root / v / f"{b}_mark1h.csv.gz", "close")
+            if not len(k) and not len(f):
+                continue
+            r, flags = {"venue": v, "sym": b}, []
+            if len(k):
+                kh = k.groupby(k.index.floor("h")).last()
+                span = int((kh.index.max() - kh.index.min()) / pd.Timedelta(hours=1)) + 1
+                r.update(perp_from=kh.index.min().strftime("%Y-%m-%d"), perp_h=len(kh),
+                         perp_missing_pct=100 * (1 - len(kh) / span), perp_dup=int(k.index.floor("h").duplicated().sum()),
+                         zero_vol_pct=100 * float((vol == 0).mean()) if len(vol) else np.nan,
+                         flat_pct=100 * float((kh.diff() == 0).mean()),
+                         max_1h_move_pct=100 * float(np.abs(np.log(kh).diff()).max()))
+                if kh.index.max() < now - pd.Timedelta(days=2):
+                    flags.append("ENDS-EARLY")
+                if len(ref_h) and len(kh) < 0.9 * min(len(ref_h), 24 * (now - pd.Timestamp(a.since)).days) and v not in (
+                        "gate", "kucoin"):
+                    flags.append("SHORT-HISTORY")
+                if r["zero_vol_pct"] > 5:
+                    flags.append("ZERO-VOLUME")
+                if r["max_1h_move_pct"] > 30:
+                    flags.append("SPIKE")
+                if r["perp_missing_pct"] > 2:
+                    flags.append("GAPS")
+                if len(ref_h) and v != "binance":
+                    j = pd.concat([kh, ref_h], axis=1, join="inner").dropna()
+                    if len(j):
+                        gbp = 1e4 * np.log(j.iloc[:, 0] / j.iloc[:, 1])
+                        r.update(gap_vs_binance_med_bp=float(gbp.median()), gap_abs_p99_bp=float(gbp.abs().quantile(.99)),
+                                 gap_abs_max_bp=float(gbp.abs().max()))
+                        if abs(r["gap_vs_binance_med_bp"]) > 50:
+                            flags.append("PRICE-SCALE?")
+                        if r["gap_abs_max_bp"] > 1000:
+                            flags.append("PRICE-OUTLIER")
+            if len(f):
+                gh = f.index.to_series().diff().dt.total_seconds().div(3600).round()
+                mode = float(gh.mode().iloc[0]) if len(gh.dropna()) else np.nan
+                r.update(fund_from=f.index.min().strftime("%Y-%m-%d"), prints=len(f), interval_h=mode,
+                         irregular_pct=100 * float((gh.dropna() != mode).mean()) if len(gh.dropna()) else np.nan,
+                         off_hour_pct=100 * float((f.index.minute + f.index.second > 0).mean()),
+                         rate_absmax_bp=1e4 * float(f.abs().max()), mean_bp_per_8h=1e4 * float(f.mean()) * 8 / (mode or 8))
+                if len(ref_f) and v != "binance":
+                    fd = f.groupby(f.index.floor("D")).sum()
+                    rd = ref_f.groupby(ref_f.index.floor("D")).sum()
+                    j = pd.concat([fd, rd], axis=1, join="inner").dropna()
+                    if len(j) > 30:
+                        r["fund_corr_binance"] = float(j.iloc[:, 0].corr(j.iloc[:, 1]))
+                        if r["fund_corr_binance"] < 0.3:
+                            flags.append("FUNDING-UNRELATED?")
+                if r["rate_absmax_bp"] > 300:
+                    flags.append("FUNDING-EXTREME")
+                if r["off_hour_pct"] > 1:
+                    flags.append("PRINT-TIMES")
+            if len(m) and len(k):
+                j = pd.concat([k.groupby(k.index.floor("h")).last(), m.groupby(m.index.floor("h")).last()],
+                              axis=1, join="inner").dropna()
+                if len(j):
+                    d = (1e4 * np.log(j.iloc[:, 0] / j.iloc[:, 1])).abs()
+                    r.update(last_vs_mark_med_bp=float(d.median()), last_vs_mark_p99_bp=float(d.quantile(.99)))
+            r["flags"] = " ".join(flags)
+            rows.append(r)
+    V = pd.DataFrame(rows)
+    pd.set_option("display.width", 320)
+    pd.set_option("display.max_columns", 40)
+    pd.set_option("display.max_rows", 1000)
+    pd.set_option("display.float_format", lambda x: f"{x:,.2f}")
+    print("1. data per venue and symbol (gap = this venue's perp vs Binance perp, same hour)")
+    print(V.to_string(index=False))
+    print("\n2. flags")
+    flagged = V[V["flags"] != ""]
+    print(flagged[["venue", "sym", "flags"]].to_string(index=False) if len(flagged) else "   none")
+    print("\n3. per venue (medians over symbols)")
+    cols = [c for c in ("perp_h", "zero_vol_pct", "flat_pct", "gap_abs_p99_bp", "prints", "fund_corr_binance",
+                        "mean_bp_per_8h", "last_vs_mark_med_bp") if c in V]
+    print(V.groupby("venue")[cols].median().to_string())
+    # accounting identity on every pair: hourly P&L sums to funding + gap - fees per trade
+    leaders = [v for v in a.leaders.split(",") if v]
+    laggers = [v for v in a.laggers.split(",") if v]
+    bad, n = 0, 0
+    for b in _bases(a):
+        for vL in leaders:
+            for vG in laggers:
+                P = _pair_inputs(root, b, vG, vL)
+                if P is None:
+                    continue
+                pnl, t_in, t_out, dirs, fund, gap, mae = _core(P["s"], P["z"], P["gfc"], P["fpay"], P["valid"],
+                                                               3.0, 0.0, 1, 3.0, True, True, 6)
+                n += 1
+                if abs(pnl.sum() - (fund.sum() + gap.sum() - 2 * 3.0 * len(t_in))) > 1e-6:
+                    bad += 1
+    print(f"\n4. accounting identity (hourly P&L = funding + price gap - fees, per trade): {n - bad} of {n} pairs OK")
+    out = root / "verify.csv"
+    V.to_csv(out, index=False)
+    print(f"saved {out}")
+    return 0
+
+
+def _all_pairs(a, root: Path, kindG: str = "perp1h"):
+    pairs = []
+    for b in _bases(a):
+        for vL in (v for v in a.leaders.split(",") if v):
+            for vG in (v for v in a.laggers.split(",") if v):
+                P = _pair_inputs(root, b, vG, vL, kindG=kindG)
+                if P is not None:
+                    pairs.append((f"{b} {vG}/{vL}", P))
+    return pairs
+
+
+def _evaluate(pairs, cell, cost, split, mutate=None) -> dict:
+    e, x, gm, pt = cell
+    daily, rows = [], []
+    for lab, P in pairs:
+        s, z, gfc, fpay, valid = P["s"], P["z"], P["gfc"], P["fpay"], P["valid"]
+        if mutate is not None:
+            s, z, gfc, fpay, valid = mutate(P)
+        pnl, t_in, t_out, dirs, fund, gap, mae = _core(s, z, gfc, fpay, valid, e, x, gm, cost, True, True, pt)
+        daily.append(pd.Series(pnl, index=P["grid"]))
+        for k in range(len(t_in)):
+            rows.append({"pair": lab, "lagger": lab.split()[1].split("/")[0], "leader": lab.split("/")[1],
+                         "sym": lab.split()[0], "t": P["grid"][t_in[k]], "fund": fund[k], "gap": gap[k],
+                         "net": fund[k] + gap[k] - 2 * cost, "hours": int(t_out[k] - t_in[k])})
+    if not daily:
+        return {}
+    D = pd.concat(daily, axis=1).fillna(0).sum(axis=1)
+    D = D.groupby(D.index.floor("D")).sum()
+    D2 = D[D.index >= split.floor("D")]
+    T = pd.DataFrame(rows)
+    T2 = T[T.t >= split] if len(T) else T
+    rng = np.random.default_rng(0)
+    boot = np.array([rng.choice(D2.to_numpy(), len(D2)).sum() for _ in range(2000)]) if len(D2) > 5 else np.array([np.nan])
+    sd = D2.std(ddof=1)
+    return {"trades": len(T2), "net_bp": D2.sum(), "ci95_lo": np.nanpercentile(boot, 2.5),
+            "ci95_hi": np.nanpercentile(boot, 97.5), "t_day": D2.mean() / (sd / np.sqrt(len(D2))) if sd > 0 else np.nan,
+            "pos_days_%": 100 * (D2[D2 != 0] > 0).mean() if (D2 != 0).any() else np.nan,
+            "fund_bp/tr": T2.fund.mean() if len(T2) else np.nan, "gap_bp/tr": T2.gap.mean() if len(T2) else np.nan,
+            "net_bp/tr": T2.net.mean() if len(T2) else np.nan, "win_%": 100 * (T2.net > 0).mean() if len(T2) else np.nan,
+            "_T": T, "_D": D}
+
+
+def _choose(pairs, a, cost, split):
+    best, best_v = None, -np.inf
+    for cell in _grid_cells(a):
+        e, x, gm, pt = cell
+        tot = 0.0
+        for _, P in pairs:
+            pnl, *_ = _core(P["s"], P["z"], P["gfc"], P["fpay"], P["valid"], e, x, gm, cost, True, True, pt)
+            tot += pnl[P["grid"] < split].sum()
+        if tot > best_v:
+            best, best_v = cell, tot
+    return best
+
+
+def cmd_robust(a) -> int:
+    """One configuration under every stress we can think of; second half only unless stated."""
+    root = Path(a.data).expanduser()
+    fee_l = a.fee_maker if a.maker_leg == "leader" else a.fee_taker
+    fee_g = a.fee_taker if a.maker_leg == "leader" else a.fee_maker
+    cost = fee_l + fee_g + a.slip_bp
+    pairs = _all_pairs(a, root)
+    if not pairs:
+        print("no pairs: run download")
+        return 1
+    t_all = pd.DatetimeIndex(sorted(set().union(*[set(p[1]["grid"][[0, -1]]) for p in pairs])))
+    split = pd.Timestamp(a.split) if a.split else t_all.min() + (t_all.max() - t_all.min()) / 2
+    if a.cell:
+        v = [float(x) for x in a.cell.split(",")]
+        cell = (v[0], v[1], int(v[2]), int(v[3]))
+    else:
+        cell = _choose(pairs, a, cost, split)
+    print(f"ROBUSTNESS  cell: entry {cell[0]:g} bp/8h, exit {cell[1]:g}, gap rule {'favourable' if cell[2] else 'any'}, "
+          f"wait {cell[3]} h ({'given' if a.cell else 'chosen on the first half'}); cost per side {cost:g} bp; "
+          f"split {split}; {len(pairs)} pairs")
+
+    def shift(P, k):
+        g = np.r_[np.zeros(k), P["gfc"][:-k]]
+        zz = np.r_[np.zeros(k), P["z"][:-k]]
+        vv = np.r_[np.zeros(k, bool), P["valid"][:-k]] & P["valid"]
+        return P["s"], zz, g, P["fpay"], vv
+
+    def novol(P):
+        ok = (P["volG"] > 0) & (P["volL"] > 0)
+        ok = ok & np.r_[False, ok[:-1]]
+        return P["s"], P["z"], P["gfc"], P["fpay"], P["valid"] & ok
+
+    variants = [
+        ("base", pairs, cost, None),
+        ("funding only (price-gap P&L removed)", pairs, cost,
+         lambda P: (np.zeros_like(P["s"]), P["z"], P["gfc"], P["fpay"], P["valid"])),
+        ("signals 1 h late", pairs, cost, lambda P: shift(P, 1)),
+        ("signals 2 h late", pairs, cost, lambda P: shift(P, 2)),
+        ("fees x2", pairs, 2 * cost, None),
+        ("+5 bp slippage per side", pairs, cost + 5, None),
+        ("+10 bp slippage per side", pairs, cost + 10, None),
+        ("hours with zero volume excluded", pairs, cost, novol),
+        ("pairs with >= 180 valid days only", [p for p in pairs if p[1]["valid_days"] >= 180], cost, None),
+        ("pairs with >= 365 valid days only", [p for p in pairs if p[1]["valid_days"] >= 365], cost, None),
+    ]
+    base = _evaluate(pairs, cell, cost, split)
+    if len(base.get("_T", [])):
+        top = (base["_T"][base["_T"].t >= split].groupby("pair").net.sum().sort_values(ascending=False).head(5).index)
+        variants.append(("without the 5 best pairs", [p for p in pairs if p[0] not in set(top)], cost, None))
+    mark_pairs = _all_pairs(a, root, kindG="mark1h")
+    if mark_pairs:
+        labs = {p[0] for p in mark_pairs}
+        variants.append(("same pairs as the mark set, last-trade prices", [p for p in pairs if p[0] in labs], cost, None))
+        variants.append(("same pairs, MARK prices for the gap", mark_pairs, cost, None))
+    rows = []
+    for name, ps, c, mut in variants:
+        r = base if (name == "base") else _evaluate(ps, cell, c, split, mut)
+        if not r:
+            continue
+        rows.append({"variant": name, "pairs": len(ps), **{k: v for k, v in r.items() if not k.startswith("_")}})
+    R = pd.DataFrame(rows)
+    pd.set_option("display.width", 260)
+    pd.set_option("display.max_columns", 30)
+    pd.set_option("display.max_rows", 500)
+    pd.set_option("display.float_format", lambda x: f"{x:,.2f}")
+    print("\n1. stresses, second half (net_bp summed over pairs; ci95 = bootstrap over days)")
+    print(R.to_string(index=False))
+    T, D = base["_T"], base["_D"]
+    T2 = T[T.t >= split]
+    for key in ("lagger", "leader"):
+        g = T2.groupby(key).agg(trades=("net", "size"), net_bp=("net", "sum"), net_bp_tr=("net", "mean"),
+                                fund_tr=("fund", "mean"), gap_tr=("gap", "mean"), win=("net", lambda x: 100 * (x > 0).mean()))
+        print(f"\n2. by {key}, second half")
+        print(g.sort_values("net_bp", ascending=False).to_string())
+    print("\n3. by year, whole period (selection was on the first half, so earlier years are in-sample)")
+    yr = T.groupby(T.t.dt.year).agg(trades=("net", "size"), net_bp=("net", "sum"), net_bp_tr=("net", "mean"),
+                                     fund_tr=("fund", "mean"), gap_tr=("gap", "mean"))
+    print(yr.to_string())
+    s_ = T2.groupby("sym").net.sum().sort_values()
+    print("\n4. by symbol, second half: worst 8 / best 8 (bp)")
+    print("   worst: " + ", ".join(f"{k} {v:,.0f}" for k, v in s_.head(8).items()))
+    print("   best:  " + ", ".join(f"{k} {v:,.0f}" for k, v in s_.tail(8)[::-1].items()))
+    hz = T2.hours
+    print(f"\n5. holding time, second half: median {hz.median():.0f} h, 75th {hz.quantile(.75):.0f} h, "
+          f"90th {hz.quantile(.9):.0f} h, max {hz.max():.0f} h; trades closed within one print interval: "
+          f"{100 * (hz <= 8).mean():.0f}%")
+    out = root / "robust.csv"
+    R.to_csv(out, index=False)
+    print(f"\nsaved {out}")
+    return 0
+
+
 def cmd_selftest(a) -> int:
     import tempfile
     ok_all = []
@@ -602,6 +886,15 @@ def cmd_selftest(a) -> int:
     p_wait, *_ = _core(s4, z4, g4, np.zeros(T), v4, 2.0, 0.0, 0, 0.0, True, False, 4)
     ok_all.append((f"waiting out a post-print spike: unwind at once {p_now.sum():+.0f} bp, wait {p_wait.sum():+.0f} bp",
                    abs(p_now.sum() + 20) < 1e-9 and abs(p_wait.sum()) < 1e-9))
+    # 3c) no look-ahead: a print in the bar where we enter is NOT ours; the next one is
+    s5 = np.zeros(20)
+    g5 = np.r_[np.zeros(5), np.full(15, 5.0)]
+    f5 = np.zeros(20)
+    f5[5] = 100.0                                             # print in the entry bar (paid at its open, before we are in)
+    f5[13] = 7.0                                              # next print
+    p5, t5, *_ = _core(s5, s5, g5, f5, np.ones(20, np.bool_), 2.0, 0.0, 0, 0.0, True, True, 0)
+    ok_all.append(("no look-ahead: the print in the entry bar is not earned, the next one is",
+                   len(t5) == 1 and t5[0] == 5 and abs(p5.sum() - 7.0) < 1e-9))
     # 4) full pipeline on synthetic files: AR(1) funding gap with no edge and fees -> net negative;
     #    a persistent gap -> positive
     rng = np.random.default_rng(5)
@@ -637,6 +930,11 @@ def cmd_selftest(a) -> int:
     a.data, a.symbols, a.leaders, a.laggers = str(root), "EDGE,NOISE", "lead", "lag"
     rc = cmd_backtest(a)
     ok_all.append(("full backtest runs on synthetic files", rc == 0))
+    a.cell = ""
+    rc2 = cmd_robust(a)
+    ok_all.append(("robustness report runs on synthetic files", rc2 == 0))
+    rc3 = cmd_verify(a)
+    ok_all.append(("verify runs on synthetic files", rc3 == 0))
     print()
     for name, ok in ok_all:
         print(f"   {'PASS' if ok else 'FAIL'}  {name}")
@@ -648,7 +946,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("download", "coverage", "backtest", "carry", "selftest"):
+    for name in ("download", "coverage", "backtest", "carry", "selftest", "verify", "robust"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread")
         p.add_argument("--venues", default="binance,okx,bybit,gate,kucoin,htx,bitget",
@@ -671,9 +969,13 @@ def main() -> int:
                        help="which venue gets the resting order (default: the leader; the lagger takes)")
         p.add_argument("--split", default="", help="date that splits choice and test (default: middle of the period)")
         p.add_argument("--patience", default="0,6", help="hours to wait for the price gap to normalise before unwinding")
+        p.add_argument("--mark", action="store_true", help="download: also mark-price 1h candles (for `robust`)")
+        p.add_argument("--only-mark", action="store_true", help="download: mark-price candles only")
+        p.add_argument("--cell", default="", help="robust: fixed cell 'entry,exit,gaprule(0/1),wait_h' (default: chosen "
+                                                  "on the first half)")
     a = ap.parse_args()
     return {"download": cmd_download, "coverage": cmd_coverage, "backtest": cmd_backtest, "carry": cmd_carry,
-            "selftest": cmd_selftest}[a.cmd](a)
+            "selftest": cmd_selftest, "verify": cmd_verify, "robust": cmd_robust}[a.cmd](a)
 
 
 if __name__ == "__main__":
