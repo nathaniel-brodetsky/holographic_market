@@ -349,9 +349,13 @@ def _funding_paid(f: pd.Series, grid: pd.DatetimeIndex) -> np.ndarray:
     return paid
 
 
-def _matrix(root: Path, venue: str, b: str):
+def _matrix(root: Path, venue: str, b: str, guard_h: int = 0):
     """Hourly grid; basis bp B[t, k] and years to expiry TAU[t, k] for every contract k; last bar of each contract;
-    whether that bar is the one that settles; the reference index; and which index was used."""
+    whether that bar is the one that settles; the reference index; and which index was used.
+    guard_h > 0: the last guard_h hours before every expiry are dropped for ALL contracts of the venue (the continuous
+    Binance series can already show the next contract there, and a future's last prints track an average, not the
+    index), and a contract that settles is marked at basis 0 in its last bar: it settles on the average index and the
+    spot is sold over the same window."""
     C = _contracts(root, venue, b)
     I, refv = _ref(root, venue, b)
     if not C or not len(I):
@@ -384,8 +388,15 @@ def _matrix(root: Path, venue: str, b: str):
         LAST[k] = i1
         SETOK[k] = s.index.max() >= E - pd.Timedelta(hours=3)  # last bar closes within 2 h of the expiry
     keep = LAST >= 0
-    return {"grid": grid, "B": B[:, keep], "TAU": TAU[:, keep], "LAST": LAST[keep], "SETOK": SETOK[keep],
-            "exps": [e for e, k in zip(exps, keep) if k], "I": Iv, "ref": refv}
+    B, TAU, LAST, SETOK = B[:, keep], TAU[:, keep], LAST[keep], SETOK[keep]
+    exps = [e for e, k in zip(exps, keep) if k]
+    if guard_h > 0:
+        for k, E in enumerate(exps):
+            if SETOK[k]:
+                w = (grid >= E - pd.Timedelta(hours=guard_h)) & (grid < E)
+                B[w, :] = np.nan
+                B[LAST[k], k] = 0.0
+    return {"grid": grid, "B": B, "TAU": TAU, "LAST": LAST, "SETOK": SETOK, "exps": exps, "I": Iv, "ref": refv}
 
 
 def _perp_inputs(root: Path, venue: str, b: str, grid: pd.DatetimeIndex, Iv: np.ndarray):
@@ -591,45 +602,64 @@ def _venues(a):
 def cmd_coverage(a) -> int:
     """Contracts per venue, and whether each one converged. In its last minutes a future tracks its settlement price,
     which is an AVERAGE of the venue's index over the last 30 or 60 minutes, not the index at 08:00; so the last close
-    is compared with the index close and with two hourly-data proxies of those averages."""
+    is compared with the index close and with two hourly-data proxies of those averages. Raw data, no guard window."""
     root = Path(a.data).expanduser()
+    g_h = a.guard_h
     rows, per = [], []
     for v in _venues(a):
         for b in _bases(a):
             M = _matrix(root, v, b)
             if M is None:
                 continue
-            I = M["I"]
-            got = []
+            I, Bm = M["I"], M["B"]
+            got, edge, tails = [], [], []
             for k in range(len(M["exps"])):
                 L = M["LAST"][k]
-                bl = M["B"][L, k]
+                bl = Bm[L, k]
                 if not M["SETOK"][k] or L < 1 or not np.isfinite(bl) or not np.isfinite(I[L - 1]):
                     continue
                 F = I[L] * np.exp(bl / 1e4)
                 c = (bl, 1e4 * np.log(F / (0.5 * (I[L - 1] + I[L]))), 1e4 * np.log(F / (0.25 * I[L - 1] + 0.75 * I[L])))
                 got.append(c)
+                j = L - g_h
+                if j > 0 and np.isfinite(Bm[j, k]):
+                    edge.append(abs(Bm[j, k]))
+                run = 0
+                for x_ in Bm[max(L - 72, 0):L + 1, k][::-1]:     # hours at the end with |b| > 30 bp
+                    if np.isfinite(x_) and abs(x_) > 30:
+                        run += 1
+                    else:
+                        break
+                tails.append(run)
                 per.append({"venue": v, "sym": b, "expiry": f"{M['exps'][k]:%Y-%m-%d}", "vs_close": c[0],
                             "vs_1h_avg": c[1], "vs_30m_avg": c[2], "best": min(abs(c[1]), abs(c[2])),
-                            "index_last_hour_bp": 1e4 * np.log(I[L] / I[L - 1])})
+                            "index_last_h_bp": 1e4 * np.log(I[L] / I[L - 1]), "bad_tail_h": run,
+                            "last_12h_bp": " ".join(f"{x_:.0f}" for x_ in Bm[max(L - 11, 0):L + 1, k])})
             G = np.abs(np.array(got)) if got else np.full((1, 3), np.nan)
             best = np.nanmin(G[:, 1:], axis=1)
             rows.append({"venue": v, "sym": b, "index": M["ref"], "contracts": len(M["exps"]),
                          "first": f"{M['exps'][0]:%Y-%m-%d}", "last": f"{M['exps'][-1]:%Y-%m-%d}",
-                         "hours": int(np.isfinite(M["B"]).sum()), "not_settled": int((~M["SETOK"]).sum()),
+                         "not_settled": int((~M["SETOK"]).sum()),
                          "vs_close_med": float(np.nanmedian(G[:, 0])), "vs_1h_avg_med": float(np.nanmedian(G[:, 1])),
                          "vs_30m_avg_med": float(np.nanmedian(G[:, 2])), "best_max": float(np.nanmax(best)),
-                         "flag": "CHECK" if np.nanmax(best) > 30 else ""})
+                         f"at_E-{g_h}h_med": float(np.median(edge)) if edge else np.nan,
+                         f"at_E-{g_h}h_max": float(np.max(edge)) if edge else np.nan,
+                         "bad_tail_max_h": int(max(tails)) if tails else 0,
+                         "flag": ("TAIL>GUARD" if tails and max(tails) >= g_h else
+                                  "CHECK" if edge and np.max(edge) > 30 else "")})
     _fmt()
     R = pd.DataFrame(rows)
     print("contracts per venue; |basis| in the contract's last hour, bp: vs the index close, vs the last-hour average "
           "(Binance, OKX),\nvs the last-30-minute average (Deribit, Bybit). Each venue settles on its OWN index, so a few "
-          "bp remain. not_settled = still trading or data stops > 2 h early")
+          "bp remain. not_settled = still trading or data stops > 2 h early.\n"
+          f"at_E-{g_h}h = |basis| {g_h} h before expiry, where the backtests stop marking (should be a few bp); "
+          f"bad_tail = hours at the end with |basis| > 30 bp\n(e.g. the continuous series already showing the next "
+          f"contract); TAIL>GUARD = raise --guard-h")
     print(R.to_string(index=False) if len(R) else "   nothing: run download")
     if per:
         Pt = pd.DataFrame(per).sort_values("best", ascending=False)
-        print("\nworst contracts (by the better of the two averages)")
-        print(Pt.head(12).to_string(index=False))
+        print("\nworst contracts (by the better of the two averages); last_12h_bp = basis in each of the last 12 hours")
+        print(Pt.head(15).to_string(index=False))
     return 0
 
 
@@ -639,7 +669,7 @@ def cmd_basis(a) -> int:
     for b in _bases(a):
         cols, summ = {}, []
         for v in _venues(a):
-            M = _matrix(root, v, b)
+            M = _matrix(root, v, b, a.guard_h)
             if M is None:
                 continue
             B, TAU, LAST, grid = M["B"], M["TAU"], M["LAST"], M["grid"]
@@ -739,7 +769,7 @@ def cmd_carry(a) -> int:
           f"same-bar fills).")
     rows, rows2, yearly = [], [], []
     for v in _venues(a):
-        mats = {b: _matrix(root, v, b) for b in _bases(a)}
+        mats = {b: _matrix(root, v, b, a.guard_h) for b in _bases(a)}
         mats = {b: M for b, M in mats.items() if M is not None}
         if not mats:
             continue
@@ -816,7 +846,7 @@ def cmd_carry(a) -> int:
     return 0
 
 
-def _x_pairs(root: Path, venues, bases):
+def _x_pairs(root: Path, venues, bases, guard_h: int = 0):
     """Every (coin, expiry) traded on two venues: hourly spread inputs on the common hours."""
     out = []
     for b in bases:
@@ -826,6 +856,8 @@ def _x_pairs(root: Path, venues, bases):
                 for E in sorted(set(C[vA]) & set(C[vB])):
                     A, Bs = C[vA][E], C[vB][E]
                     lo, hi = max(A.index.min(), Bs.index.min()), min(A.index.max(), Bs.index.max())
+                    if guard_h > 0:                            # leave before the expiry window (see _matrix)
+                        hi = min(hi, E - pd.Timedelta(hours=guard_h + 1))
                     if hi - lo < pd.Timedelta(days=7):
                         continue
                     grid = pd.date_range(lo, hi, freq="h")
@@ -834,7 +866,7 @@ def _x_pairs(root: Path, venues, bases):
                         s = 1e4 * np.log(rA.ffill(limit=2).to_numpy() / rB.ffill(limit=2).to_numpy())
                     valid = rA.notna().to_numpy() & rB.notna().to_numpy()
                     s = pd.Series(s).ffill().bfill().to_numpy()
-                    settles = bool(hi >= E - pd.Timedelta(hours=3))
+                    settles = bool(hi >= E - pd.Timedelta(hours=3)) and guard_h == 0
                     out.append({"lab": f"{b} {vA}/{vB} {E:%y%m%d}", "sym": b, "pair": f"{vA}/{vB}", "E": E,
                                 "grid": grid, "s": s, "valid": valid, "settles": settles,
                                 "tau_d": ((E - grid).total_seconds() / 86400).to_numpy()})
@@ -877,7 +909,7 @@ def _x_eval(X, cell, costs, split, lag=0, dmin_d=1.0):
 def cmd_datedx(a) -> int:
     root = Path(a.data).expanduser()
     venues = _venues(a)
-    X = _x_pairs(root, venues, _bases(a))
+    X = _x_pairs(root, venues, _bases(a), a.guard_h)
     if not X:
         print("no coin/expiry traded on two venues: run download")
         return 1
@@ -989,6 +1021,25 @@ def cmd_selftest(a) -> int:
                    abs(pnl.sum() - exp_gross) < 1e-6 and all(how == 1) and 7 < yld < 10.5))
     conv = np.array([M["B"][M["LAST"][k], k] for k in range(len(M["exps"]))])
     ok_all.append((f"each contract converges in its last hour (max |b| {np.abs(conv).max():.2f} bp)", np.abs(conv).max() < 0.5))
+    # 3b) the continuous series shows the next contract in the last 3 hours of one contract: with the guard the hold
+    #     P&L is the entry basis, without it the fake last prints cost the trade
+    import shutil
+    root2 = Path(tempfile.mkdtemp(prefix="datedbasis_g_"))
+    shutil.copytree(root / "binance_um", root2 / "binance_um")
+    e0, e1 = exps[1], exps[2]
+    f0, f1 = root2 / "binance_um" / f"BTC_{e0:%y%m%d}.csv.gz", root2 / "binance_um" / f"BTC_{e1:%y%m%d}.csv.gz"
+    d0, d1 = pd.read_csv(f0), pd.read_csv(f1)
+    tail = d0.ts >= (e0 - pd.Timedelta(hours=3) - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1)
+    d0.loc[tail, "close"] = d1.set_index("ts").close.reindex(d0.ts[tail]).to_numpy()
+    d0.to_csv(f0, index=False)
+    res = {}
+    for gh in (0, 6):
+        Mg = _matrix(root2, "binance_um", "BTC", gh)
+        pg, ti, to, kk, *_ = _carry_core(Mg["B"], Mg["B"], Mg["TAU"], Mg["LAST"], Mg["SETOK"], 0.0, -1e9, 0, 7 / 365.25,
+                                         0.0, 0.0, 0.0)
+        res[gh] = pg.sum()
+    ok_all.append((f"next contract leaking into the last 3 h: hold P&L {res[0]:,.0f} bp without the guard, {res[6]:,.0f} "
+                   f"with it (clean data: {pnl.sum():,.0f})", abs(res[6] - pnl.sum()) < 5 and res[0] < pnl.sum() - 50))
     # 4) no look-ahead: a basis jump in the entry bar is not earned
     B1 = np.full((50, 1), 100.0)
     B1[10:, 0] = 60.0
@@ -1063,6 +1114,7 @@ def main() -> int:
         p.add_argument("--x-entries", default="5,10,15,20,30,50", help="datedx: entry thresholds, bp")
         p.add_argument("--x-exits", default="0,2,5", help="datedx: exit thresholds, bp")
         p.add_argument("--split", default="", help="date that splits choice and test (default: middle)")
+        p.add_argument("--guard-h", type=int, default=6, help="hours before each expiry that are not traded or marked")
     a = ap.parse_args()
     return {"download": cmd_download, "coverage": cmd_coverage, "basis": cmd_basis, "carry": cmd_carry,
             "datedx": cmd_datedx, "selftest": cmd_selftest}[a.cmd](a)
