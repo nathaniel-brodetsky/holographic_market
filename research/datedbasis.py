@@ -427,7 +427,8 @@ def _perp_inputs(root: Path, venue: str, b: str, grid: pd.DatetimeIndex, Iv: np.
         pb = 1e4 * np.log(Pv / Iv)
     fpay = _funding_paid(f, grid)
     fc = pd.Series(fpay).rolling(168, min_periods=24).sum().to_numpy() * (8760 / 168) / 100   # trailing 7 d, %/yr
-    return {"pb": pb, "fpay": fpay, "fc": fc, "venue": pv}
+    fc30 = pd.Series(fpay).rolling(720, min_periods=168).sum().to_numpy() * (8760 / 720) / 100
+    return {"pb": pb, "fpay": fpay, "fc": fc, "fc30": fc30, "venue": pv}
 
 
 # ── simulation cores ───────────────────────────────────────────────────────────
@@ -807,7 +808,7 @@ def cmd_carry(a) -> int:
           f"financing at f, subtract f x time in position.\n  Timed rules are chosen on the first half with fills 1 h "
           f"after the signal (last-trade closes of thin futures bounce; a rule that trades the bounce looks great on "
           f"same-bar fills).")
-    rows, rows2, yearly = [], [], []
+    rows, rows2, rows3, yearly = [], [], [], []
     for v in _venues(a):
         mats = {b: _matrix(root, v, b, a.guard_h, a.max_ann) for b in _bases(a)}
         mats = {b: M for b, M in mats.items() if M is not None}
@@ -862,6 +863,16 @@ def cmd_carry(a) -> int:
                     for y in yr.index:
                         yearly.append({"venue": v, "sym": b, "year": y, "what": "switch", "v": yr[y] / _years(int(hrs[y]))})
             rows2.append(r2)
+            r3 = {"venue": v, "sym": b, "perp_carry": r2["perp_carry_%/yr"]}
+            for fdays, fkey in ((7, "fc"), (30, "fc30")):
+                for hur in (2.0, 4.0):
+                    sp, share, nsw = _switch_core(M["B"], _lagged(M["B"], 24), M["TAU"], M["LAST"], M["SETOK"],
+                                                  P["pb"], P["fpay"], _lagged(P[fkey], 24), hur, dmin,
+                                                  2 * a.fee_fut + 2 * a.slip_bp, a.fee_deliv + a.fee_fut + a.slip_bp,
+                                                  daily, M["VOL"], True)
+                    r3[f"funding {fdays}d, hurdle {hur:g}%"] = float(np.nansum(sp[ok])) / 100 / _years(int(ok.sum()))
+                    r3[f"sw {fdays}d/{hur:g}%"] = nsw
+            rows3.append(r3)
             py = pd.Series(pp, index=g).groupby(g.year).sum() / 100
             hrs = pd.Series(1, index=g).groupby(g.year).sum()
             for y in py.index:
@@ -880,6 +891,11 @@ def cmd_carry(a) -> int:
               f"the front quarterly and acts only in an hour it traded:\n   what survives there is the slow regime "
               f"effect, not noise or stale prices. dated_share and switches are for that variant")
         print(pd.DataFrame(rows2).to_string(index=False))
+    if rows3:
+        print("\n2b. the daily front-quarterly switch under other settings (second half, %/yr; sw = number of switches): "
+              "funding forecast over 7 or 30 days,\n   hurdle 2 or 4 %/yr. Nothing here is chosen; if most settings beat "
+              "the perp carry the effect is not a fitted accident")
+        print(pd.DataFrame(rows3).to_string(index=False))
     Y = pd.DataFrame(yearly)
     if len(Y):
         print("\n3. by calendar year, whole period, %/yr: dated = always in the front quarterly; perp = perp carry; "
