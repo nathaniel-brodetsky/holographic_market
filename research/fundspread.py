@@ -1049,6 +1049,13 @@ def cmd_deepdive(a) -> int:
         for c in costs:
             row.update({f"net/tr@{c:g}": np.nan, f"t_day@{c:g}": t_st, f"roc5x%@{c:g}": S[f"roc{c:g}"].mean()})
         rows.append(row)
+        for ldr in sorted(S.leader.unique()):
+            sub = S[S.leader == ldr]
+            row = {"variant": f"   static, {ldr} as the leader", "pairs": len(sub), "trades": len(sub),
+                   "fund/tr": np.nan, "gap/tr": np.nan, "load95": float(len(sub))}
+            for c in costs:
+                row.update({f"net/tr@{c:g}": np.nan, f"t_day@{c:g}": np.nan, f"roc5x%@{c:g}": sub[f"roc{c:g}"].mean()})
+            rows.append(row)
     print("\n1. second half. roc5x% = net per year on capital at 5x per leg (capital for the 95th-percentile number "
           "of open pairs);\n   the static row needs capital for every pair all the time. t_day: daily P&L over all pairs.")
     print(pd.DataFrame(rows).to_string(index=False))
@@ -1058,6 +1065,9 @@ def cmd_deepdive(a) -> int:
         return 0
     cL, cH = costs[0], costs[-1]
     T = rs[cH]["_T"].copy()
+    if not len(T):                                            # no trades at this cell: keep the static parts
+        T = pd.DataFrame({"sym": pd.Series(dtype=object), "t": pd.Series(dtype="datetime64[ns]"),
+                          "fund": pd.Series(dtype=float), "gap": pd.Series(dtype=float), "net": pd.Series(dtype=float)})
     T["q"] = T.t.dt.to_period("Q")
     Fh = pd.concat([pd.Series(np.where(P["valid"], P["fpay"], 0.0), index=P["grid"]) for _, P in pairs],
                    axis=1).fillna(0).sum(axis=1)
@@ -1081,6 +1091,7 @@ def cmd_deepdive(a) -> int:
     G[f"net_tr@{cH:g}"] = G.fund_tr - 2 * cH
     G[f"net_bp@{cH:g}"] = T2.groupby("sym").net.sum()
     if len(S):
+        G = G.reindex(sorted(set(G.index) | set(S.sym)))
         G["static bp/8h"] = S.groupby("sym").bp_8h.mean()
     G[f"{lag} $M/day"] = [_usd_vol_daily(root / lag / f"{b}_perp1h.csv.gz") / 1e6 for b in G.index]
     G["binance $M/day"] = [_usd_vol_daily(root / "binance" / f"{b}_perp1h.csv.gz") / 1e6 for b in G.index]
@@ -1092,6 +1103,13 @@ def cmd_deepdive(a) -> int:
     print(f"   median {lag}/Binance traded value: {ratio:.3f}"
           + ("   <- implausible: check the volume units of this venue" if np.isfinite(ratio) and not 0.002 < ratio < 5
              else ""))
+    if "static bp/8h" in G:
+        for lo_ in (1.0, 5.0):
+            liq = G[G[f"{lag} $M/day"] >= lo_]
+            if len(liq):
+                r8 = liq["static bp/8h"].mean()
+                print(f"   symbols trading >= ${lo_:g}M/day on {lag}: {len(liq)} ({', '.join(liq.index)}); static gap "
+                      f"{r8:.2f} bp/8h = {r8 * 3 * 365 / 100:.1f}% a year on notional, unlevered")
 
     # where the funding comes from: size of the lagger's print in each bar we were paid
     bins, labs = [1e-9, 1, 2, 5, 10, 30], ["no lagger print", "<=1 bp", "1-2", "2-5", "5-10", "10-30", ">30"]
@@ -1126,6 +1144,39 @@ def cmd_deepdive(a) -> int:
         print(f"\n5. capacity guess: 1% of each symbol's daily {lag} traded value per position = ${cap.sum():,.1f}M "
               f"notional per leg in total;\n   at the static funding gap that earns ~${usd / 1e6:,.2f}M a year before "
               f"costs (one leader per symbol)")
+
+    # holding the spread: each leg sits on its own venue with its own margin. Worst move against a leg within a UTC
+    # day, measured from the previous day's last close (margin topped up once a day); hourly closes, so a lower bound
+    print(f"\n6. holding the spread (short {lag}, long Binance): worst move against a leg within one UTC day, from the "
+          f"previous close;\n   hourly closes, so wicks are missed (a lower bound). 'days over Lx' = days the move "
+          f"exceeds 1/L - 1% (isolated margin gone)")
+    rows6, hit = [], []
+    for b in G.index:
+        pg, pl = (_read(root / v_ / f"{b}_perp1h.csv.gz", "close") for v_ in (lag, "binance"))
+        if not len(pg) or not len(pl):
+            continue
+        pg, pl = (x.groupby(x.index.floor("h")).last() for x in (pg, pl))
+
+        def day_move(px, up):
+            d = px.index.floor("D")
+            prev = px.groupby(d).last().shift(1)
+            return (px.groupby(d).max() / prev - 1) if up else (1 - px.groupby(d).min() / prev)
+        w = pd.concat([day_move(pg, True), day_move(pl, False)], axis=1).max(axis=1).dropna()
+        if not len(w):
+            continue
+        r6 = {"sym": b, "days": len(w), "worst %": 100 * w.max(), "worst day": w.idxmax().date()}
+        for L in (2, 3, 5):
+            r6[f"days over {L}x"] = int((w >= 1 / L - 0.01).sum())
+        rows6.append(r6)
+        hit.append((w >= 1 / 3 - 0.01).rename(b))
+    if rows6:
+        R6 = pd.DataFrame(rows6).sort_values("worst %", ascending=False)
+        print(R6.to_string(index=False))
+        print("   total symbol-days over: " + ", ".join(f"{L}x {int(R6[f'days over {L}x'].sum())}" for L in (2, 3, 5)))
+        Hd = pd.concat(hit, axis=1).fillna(False).sum(axis=1)
+        top = Hd[Hd > 0].sort_values(ascending=False).head(5)
+        if len(top):
+            print("   days with most symbols over 3x: " + ", ".join(f"{d.date()} ({int(n)})" for d, n in top.items()))
     return 0
 
 
