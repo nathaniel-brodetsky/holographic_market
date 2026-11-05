@@ -498,7 +498,7 @@ def _perp_core(pb, fpay):
 
 
 @njit(cache=True)
-def _switch_core(B, Bd, TAU, LAST, SETOK, pb, fpay, fc, hurdle, dmin_y, c_switch, c_settle):
+def _switch_core(B, Bd, TAU, LAST, SETOK, pb, fpay, fc, hurdle, dmin_y, c_switch, c_settle, dec):
     """Always long spot; hedge with the perp, or with the quarterly paying the most when its annualised basis beats the
     trailing 7-day funding (annualised) by `hurdle` %/yr; back to the perp when it falls below funding - hurdle, or at
     settlement. Returns hourly P&L and the share of hours hedged with a quarterly."""
@@ -526,7 +526,7 @@ def _switch_core(B, Bd, TAU, LAST, SETOK, pb, fpay, fc, hurdle, dmin_y, c_switch
                 switches += 1
         if not np.isnan(pb[t]):
             pprev = pb[t]
-        if np.isnan(fc[t]):
+        if np.isnan(fc[t]) or not dec[t]:
             continue
         if k_ < 0:
             best, best_v = -1, -1e18
@@ -637,6 +637,19 @@ def cmd_coverage(a) -> int:
                             "last_12h_bp": " ".join(f"{x_:.0f}" for x_ in Bm[max(L - 11, 0):L + 1, k])})
             G = np.abs(np.array(got)) if got else np.full((1, 3), np.nan)
             best = np.nanmin(G[:, 1:], axis=1)
+            Mg = _matrix(root, v, b, g_h)                      # outside the expiry windows
+            dB = np.abs(np.diff(Mg["B"], axis=0))
+            jumps = int(np.nansum(dB > 50))
+            K_ = Mg["B"].shape[1]
+            dup = int(sum(np.nansum((Mg["B"][:, k] == Mg["B"][:, k + 1]) & np.isfinite(Mg["B"][:, k]))
+                          for k in range(K_ - 1)))
+            if jumps:
+                ti, ki = np.unravel_index(np.nanargmax(np.where(np.isfinite(dB), dB, -1)), dB.shape)
+                jtxt = (f"{Mg['grid'][ti + 1]:%Y-%m-%d %H}h {Mg['exps'][ki]:%y%m%d} "
+                        f"{Mg['B'][ti, ki]:.0f}->{Mg['B'][ti + 1, ki]:.0f}")
+            else:
+                jtxt = ""
+            rows_extra = {"jumps>50bp": jumps, "largest_jump": jtxt, "same_price_h": dup}
             rows.append({"venue": v, "sym": b, "index": M["ref"], "contracts": len(M["exps"]),
                          "first": f"{M['exps'][0]:%Y-%m-%d}", "last": f"{M['exps'][-1]:%Y-%m-%d}",
                          "not_settled": int((~M["SETOK"]).sum()),
@@ -644,7 +657,7 @@ def cmd_coverage(a) -> int:
                          "vs_30m_avg_med": float(np.nanmedian(G[:, 2])), "best_max": float(np.nanmax(best)),
                          f"at_E-{g_h}h_med": float(np.median(edge)) if edge else np.nan,
                          f"at_E-{g_h}h_max": float(np.max(edge)) if edge else np.nan,
-                         "bad_tail_max_h": int(max(tails)) if tails else 0,
+                         "bad_tail_max_h": int(max(tails)) if tails else 0, **rows_extra,
                          "flag": ("TAIL>GUARD" if tails and max(tails) >= g_h else
                                   "CHECK" if edge and np.max(edge) > 30 else "")})
     _fmt()
@@ -654,7 +667,8 @@ def cmd_coverage(a) -> int:
           "bp remain. not_settled = still trading or data stops > 2 h early.\n"
           f"at_E-{g_h}h = |basis| {g_h} h before expiry, where the backtests stop marking (should be a few bp); "
           f"bad_tail = hours at the end with |basis| > 30 bp\n(e.g. the continuous series already showing the next "
-          f"contract); TAIL>GUARD = raise --guard-h")
+          f"contract); TAIL>GUARD = raise --guard-h.\njumps = hours where a contract's basis moved > 50 bp (outside the "
+          f"expiry windows); same_price_h = hours where two contracts show the very same price (a mislabelled series)")
     print(R.to_string(index=False) if len(R) else "   nothing: run download")
     if per:
         Pt = pd.DataFrame(per).sort_values("best", ascending=False)
@@ -805,13 +819,14 @@ def cmd_carry(a) -> int:
             pp = _perp_core(P["pb"], P["fpay"])
             r2 = {"venue": v, "sym": b, "split": f"{split.date()}",
                   "perp_carry_%/yr": float(np.nansum(pp[ok])) / 100 / _years(int(ok.sum()))}
-            for lag in (0, 1):
+            every = np.ones(len(g), np.bool_)
+            daily = np.asarray(g.hour == 0)
+            for tag, lag, dec in (("same bar", 0, every), ("1 h late", 1, every), ("daily, 1 d late", 24, daily)):
                 sp, share, nsw = _switch_core(M["B"], _lagged(M["B"], lag), M["TAU"], M["LAST"], M["SETOK"], P["pb"],
                                               P["fpay"], _lagged(P["fc"], lag), a.hurdle, dmin,
-                                              2 * a.fee_fut + 2 * a.slip_bp, a.fee_deliv + a.fee_fut + a.slip_bp)
-                tag = "same bar" if lag == 0 else "1 h late"
-                r2[f"switch_%/yr ({tag})"] = float(np.nansum(sp[ok])) / 100 / _years(int(ok.sum()))
-                if lag == 1:
+                                              2 * a.fee_fut + 2 * a.slip_bp, a.fee_deliv + a.fee_fut + a.slip_bp, dec)
+                r2[f"switch ({tag})"] = float(np.nansum(sp[ok])) / 100 / _years(int(ok.sum()))
+                if lag == 24:
                     r2["dated_share_%"] = 100 * share
                     r2["switches"] = nsw
                     yr = pd.Series(sp, index=g).groupby(g.year).sum() / 100
@@ -830,14 +845,16 @@ def cmd_carry(a) -> int:
           "hour in position;\n   settled/early/gap = how trades ended")
     print(pd.DataFrame(rows).to_string(index=False))
     if rows2:
-        print(f"\n2. the perp alternative over the same hours: perp_carry = long spot / short the Binance perp; switch = "
-              f"always long spot, hedged with the\n   quarterly when its annualised basis beats trailing 7-day funding "
-              f"by {a.hurdle:g}%/yr, otherwise with the perp")
+        print(f"\n2. the perp alternative over the same hours, %/yr: perp_carry = long spot / short the Binance perp; "
+              f"switch = always long spot, hedged with the\n   quarterly when its annualised basis beats trailing 7-day "
+              f"funding by {a.hurdle:g}%/yr, otherwise with the perp. 'daily, 1 d late' decides once a day at 00 UTC on "
+              f"what was\n   known a day earlier: what survives there is the slow regime effect, not hourly noise. "
+              f"dated_share and switches are for that variant")
         print(pd.DataFrame(rows2).to_string(index=False))
     Y = pd.DataFrame(yearly)
     if len(Y):
         print("\n3. by calendar year, whole period, %/yr: dated = always in the front quarterly; perp = perp carry; "
-              "switch = 1 h late")
+              "switch = daily, 1 d late")
         piv = Y.pivot_table(index=["sym", "year"], columns=["what", "venue"], values="v")
         print(piv.to_string())
     out = root / "carry.csv"
@@ -1062,7 +1079,7 @@ def cmd_selftest(a) -> int:
     # 5) switch: dated 10%/yr vs funding 5%/yr -> mostly dated, beats the perp carry
     P = _perp_inputs(root, "binance_um", "BTC", M["grid"], M["I"])
     sp, share, nsw = _switch_core(M["B"], M["B"], M["TAU"], M["LAST"], M["SETOK"], P["pb"], P["fpay"], P["fc"], 2.0,
-                                  7 / 365.25, 0.0, 0.0)
+                                  7 / 365.25, 0.0, 0.0, np.ones(len(M["grid"]), np.bool_))
     pp = _perp_core(P["pb"], P["fpay"])
     yrs = len(M["grid"]) / 8760
     ok_all.append((f"switch picks the quarterly when it pays more: {100 * share:.0f}% of hours dated, "
