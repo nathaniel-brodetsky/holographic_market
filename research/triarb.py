@@ -54,17 +54,33 @@ def _crosses(a):
     return [x.strip().upper() for x in a.crosses.split(",") if x.strip()]
 
 
+def _listed(exchange: str) -> set[str] | None:
+    """Symbols Tardis has for the exchange (upper case), or None when the list cannot be fetched."""
+    try:
+        import json
+        import urllib.request
+        with urllib.request.urlopen(f"https://api.tardis.dev/v1/exchanges/{exchange}", timeout=30) as r:
+            js = json.load(r)
+        return {str(x["id"]).upper().replace("/", "-").replace(":", "-") for x in js.get("availableSymbols", [])}
+    except Exception as err:                                   # noqa: BLE001
+        print(f"  (could not fetch the Tardis symbol list: {type(err).__name__}; trying every pair)", flush=True)
+        return None
+
+
 def cmd_download(a) -> int:
     script = Path(__file__).resolve().parents[1] / "infra" / "tardis_free_days.py"
     q, cr = a.quote.upper(), _crosses(a)
-    fmt = a.fmt or FMT.get(a.exchange, "{B}{Q}")
-    inst = [f"{a.exchange}:{fmt.format(B='{A}', Q=q)}"] + [f"{a.exchange}:{fmt.format(B='{A}', Q=c)}" for c in cr]
-    symbols = list(dict.fromkeys(_bases(a) + cr))
-    cmd = [sys.executable, str(script), "--venues", "", "--instruments", ",".join(inst), "--symbols", ",".join(symbols),
-           "--types", _dtype(a), "--out", a.data]
+    coins = list(dict.fromkeys(_bases(a) + cr))
+    want = [_sym(a, x, y) for x in coins for y in [q] + cr if x != y]
+    listed = _listed(a.exchange)
+    have = [s for s in want if listed is None or s.upper() in listed]
+    if listed is not None:
+        print(f"  {len(have)} of {len(want)} pairs are listed on Tardis for {a.exchange}; skipped: "
+              f"{', '.join(s for s in want if s not in have) or '-'}", flush=True)
+    cmd = [sys.executable, str(script), "--venues", "", "--instruments", ",".join(f"{a.exchange}:{s}" for s in have),
+           "--symbols", "X", "--types", _dtype(a), "--out", a.data]
     cmd += ["--dates", a.dates] if a.dates else ["--months", str(a.months)]
-    print(" ".join(cmd), flush=True)
-    print("(pairs that do not exist, e.g. BTC/BTC, come back as 404 and are skipped)", flush=True)
+    print(" ".join(cmd[:4]) + " ... " + " ".join(cmd[-6:]), flush=True)
     return subprocess.call(cmd)
 
 
@@ -213,16 +229,19 @@ def cmd_scan(a) -> int:
     gg = R[(R.fee_bp == fees[0]) & (R.latency_ms == lats[0])].groupby(["triangle", "dir"])[
         ["gross_p50_bp", "gross_p99_bp", "gross_max_bp"]].median()
     print(gg.sort_values("gross_p99_bp", ascending=False).head(30).to_string())
-    for f in sorted(set(fees))[::-1][:3]:
-        sub = R[(R.fee_bp == f) & (R.latency_ms == max(lats))]
-        if not len(sub):
+    for f in [x for x in sorted(set(fees)) if x > 0][:3]:
+        sub = R[R.fee_bp == f]
+        if not len(sub) or sub.runs.sum() == 0:
             continue
-        t = (sub.groupby(["triangle", "dir"]).agg(runs=("runs", "sum"), caught=("caught", "sum"),
-                                                  profit=("profit_q", "sum"), edge=("net_edge_p50_bp", "median"),
-                                                  size=("size_p50_q", "median"), dur=("dur_p50_ms", "median")))
-        t[["runs", "caught", "profit"]] /= nd
-        print(f"\n3. fee {f:g} bp per leg, reaction {max(lats):g} ms: best triangles per day")
-        print(t.sort_values("profit", ascending=False).head(15).to_string())
+        prof = sub.pivot_table(index=["triangle", "dir"], columns="latency_ms", values="profit_q", aggfunc="sum") / nd
+        prof.columns = [f"{q}/day @{c:g}ms" for c in prof.columns]
+        z = sub[sub.latency_ms == lats[0]].groupby(["triangle", "dir"]).agg(
+            runs=("runs", "sum"), dur_ms=("dur_p50_ms", "median"), size=("size_p50_q", "median"))
+        z["runs"] /= nd
+        t = z.join(prof)
+        t = t[t.runs > 0].sort_values(prof.columns[0], ascending=False)
+        print(f"\n3. fee {f:g} bp per leg: the triangles that paid, per day (profit by reaction time)")
+        print(t.head(15).to_string() if len(t) else "   none")
     print(f"\nsaved {out}")
     return 0
 

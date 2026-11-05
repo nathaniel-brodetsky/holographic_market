@@ -76,12 +76,12 @@ def universe(R: pd.DataFrame, DV: pd.DataFrame, top: int, every: int) -> pd.Data
     tv = DV.rolling(720, min_periods=24 * 30).sum()
     hist = R.notna().astype(float).rolling(720, min_periods=1).sum() >= 24 * 30
     tv = tv.where(hist)
-    U = pd.DataFrame(False, index=R.index, columns=R.columns)
     rb = np.arange(len(R)) % every == 0
     ranks = tv[rb].rank(axis=1, ascending=False)
-    U.loc[rb] = (ranks <= top).to_numpy()
-    U = U.where(pd.Series(rb, index=R.index), np.nan).ffill().fillna(False).astype(bool)
-    return U
+    u = np.full(R.shape, np.nan)
+    u[rb] = (ranks <= top).to_numpy().astype(float)
+    u = pd.DataFrame(u, index=R.index, columns=R.columns).ffill().fillna(0.0).to_numpy() > 0.5
+    return pd.DataFrame(u, index=R.index, columns=R.columns)
 
 
 def residuals(R: pd.DataFrame, U: pd.DataFrame):
