@@ -93,6 +93,10 @@ def _ohlcv(e, sym: str, since: int, venue: str = "", price: str | None = None) -
     extra = {"price": price} if price else {}
     if venue == "gate":                                       # Gate serves only the last 10,000 candles per interval
         since = max(since, now - 9_900 * HOUR)
+    if venue == "htx" and price == "mark":                   # HTX mark candles need a size and take no dates:
+        rows = _retry(e.fetch_ohlcv, sym, "1h", None, 2000, extra) or []   # only the last 2,000 hours exist
+        df = pd.DataFrame(rows, columns=["ts", "o", "h", "l", "close", "vol"])
+        return df[["ts", "close", "vol"]].drop_duplicates("ts").sort_values("ts")
     if venue == "htx":                                        # HTX ignores from/to when a size is sent: walk windows
         rows, t = [], since
         while t < now:
@@ -335,6 +339,15 @@ def _pair_inputs(root: Path, base: str, vG: str, vL: str, kindL: str = "perp1h",
                  kindG: str = "perp1h"):
     if kindG == "mark1h" and kindL == "perp1h":
         kindL = "mark1h"
+        for v in (vG, vL):                                    # some venues return trade candles for "mark": reject them
+            mk = _read(root / v / f"{base}_mark1h.csv.gz", "close")
+            tr = _read(root / v / f"{base}_perp1h.csv.gz", "close")
+            if not len(mk) or not len(tr):
+                return None
+            j = pd.concat([mk.groupby(mk.index.floor("h")).last(), tr.groupby(tr.index.floor("h")).last()],
+                          axis=1, join="inner").dropna()
+            if not len(j) or (j.iloc[:, 0] == j.iloc[:, 1]).mean() > 0.95:
+                return None
     pG = _read(root / vG / f"{base}_{kindG}.csv.gz", "close")
     pL = _read(root / vL / f"{base}_{kindL}.csv.gz", "close")
     if not len(pG) or not len(pL):
@@ -681,6 +694,12 @@ def cmd_verify(a) -> int:
     cols = [c for c in ("perp_h", "zero_vol_pct", "flat_pct", "gap_abs_p99_bp", "prints", "fund_corr_binance",
                         "mean_bp_per_8h", "last_vs_mark_med_bp") if c in V]
     print(V.groupby("venue")[cols].median().to_string())
+    print("\n3b. funding print times as stored (first four of BTC per venue; a print just before the hour is booked "
+          "one bar early)")
+    for v in venues:
+        f = _read(root / v / "BTC_funding.csv.gz", "rate")
+        if len(f):
+            print(f"   {v:8s} " + "  ".join(t.strftime("%Y-%m-%d %H:%M:%S") for t in f.index[:4]))
     # accounting identity on every pair: hourly P&L sums to funding + gap - fees per trade
     leaders = [v for v in a.leaders.split(",") if v]
     laggers = [v for v in a.laggers.split(",") if v]
@@ -716,13 +735,17 @@ def _all_pairs(a, root: Path, kindG: str = "perp1h"):
 
 def _evaluate(pairs, cell, cost, split, mutate=None) -> dict:
     e, x, gm, pt = cell
-    daily, rows = [], []
+    daily, rows, opens = [], [], []
     for lab, P in pairs:
         s, z, gfc, fpay, valid = P["s"], P["z"], P["gfc"], P["fpay"], P["valid"]
         if mutate is not None:
             s, z, gfc, fpay, valid = mutate(P)
         pnl, t_in, t_out, dirs, fund, gap, mae = _core(s, z, gfc, fpay, valid, e, x, gm, cost, True, True, pt)
         daily.append(pd.Series(pnl, index=P["grid"]))
+        op = np.zeros(len(pnl), np.float32)
+        for k in range(len(t_in)):
+            op[t_in[k]:t_out[k]] = 1
+        opens.append(pd.Series(op, index=P["grid"]))
         for k in range(len(t_in)):
             rows.append({"pair": lab, "lagger": lab.split()[1].split("/")[0], "leader": lab.split("/")[1],
                          "sym": lab.split()[0], "t": P["grid"][t_in[k]], "fund": fund[k], "gap": gap[k],
@@ -737,11 +760,18 @@ def _evaluate(pairs, cell, cost, split, mutate=None) -> dict:
     rng = np.random.default_rng(0)
     boot = np.array([rng.choice(D2.to_numpy(), len(D2)).sum() for _ in range(2000)]) if len(D2) > 5 else np.array([np.nan])
     sd = D2.std(ddof=1)
+    C = pd.concat(opens, axis=1).fillna(0).sum(axis=1)
+    C2 = C[C.index >= split]
+    load = max(float(C2.quantile(0.95)) if len(C2) else 1.0, 1.0)
+    roc5 = D2.sum() / 100 / max(len(D2) / 365, 1e-9) / (load * 2 / 5)
+    by_lag = (T2.groupby("lagger").net.mean() if len(T2) else pd.Series(dtype=float))
     return {"trades": len(T2), "net_bp": D2.sum(), "ci95_lo": np.nanpercentile(boot, 2.5),
             "ci95_hi": np.nanpercentile(boot, 97.5), "t_day": D2.mean() / (sd / np.sqrt(len(D2))) if sd > 0 else np.nan,
             "pos_days_%": 100 * (D2[D2 != 0] > 0).mean() if (D2 != 0).any() else np.nan,
             "fund_bp/tr": T2.fund.mean() if len(T2) else np.nan, "gap_bp/tr": T2.gap.mean() if len(T2) else np.nan,
             "net_bp/tr": T2.net.mean() if len(T2) else np.nan, "win_%": 100 * (T2.net > 0).mean() if len(T2) else np.nan,
+            "load95": load, "roc_5x_%yr": roc5,
+            "net_bp/tr by lagger": " ".join(f"{k}:{v:+.1f}" for k, v in by_lag.items()),
             "_T": T, "_D": D}
 
 
@@ -802,6 +832,14 @@ def cmd_robust(a) -> int:
         ("hours with zero volume excluded", pairs, cost, novol),
         ("pairs with >= 180 valid days only", [p for p in pairs if p[1]["valid_days"] >= 180], cost, None),
         ("pairs with >= 365 valid days only", [p for p in pairs if p[1]["valid_days"] >= 365], cost, None),
+        ("funding only AND signals 1 h late", pairs, cost,
+         lambda P: (np.zeros_like(P["s"]),) + shift(P, 1)[1:]),
+        ("signals 1 h late AND +5 bp slippage", pairs, cost + 5, lambda P: shift(P, 1)),
+        ("without HTX", [p for p in pairs if " htx/" not in p[0]], cost, None),
+        ("HTX only", [p for p in pairs if " htx/" in p[0]], cost, None),
+        ("HTX only, signals 1 h late", [p for p in pairs if " htx/" in p[0]], cost, lambda P: shift(P, 1)),
+        ("HTX only, funding only AND 1 h late", [p for p in pairs if " htx/" in p[0]], cost,
+         lambda P: (np.zeros_like(P["s"]),) + shift(P, 1)[1:]),
     ]
     base = _evaluate(pairs, cell, cost, split)
     if len(base.get("_T", [])):
@@ -809,9 +847,21 @@ def cmd_robust(a) -> int:
         variants.append(("without the 5 best pairs", [p for p in pairs if p[0] not in set(top)], cost, None))
     mark_pairs = _all_pairs(a, root, kindG="mark1h")
     if mark_pairs:
-        labs = {p[0] for p in mark_pairs}
-        variants.append(("same pairs as the mark set, last-trade prices", [p for p in pairs if p[0] in labs], cost, None))
-        variants.append(("same pairs, MARK prices for the gap", mark_pairs, cost, None))
+        labs = {p[0] for p in mark_pairs} & {p[0] for p in pairs}
+        lo = {p[0]: p[1]["grid"][0] for p in mark_pairs}
+
+        def same_window(P_list):                          # same pairs AND the same hours as the mark data
+            out = []
+            for lab, P in P_list:
+                if lab in labs:
+                    m = P["grid"] >= lo[lab]
+                    out.append((lab, {k: (v[m] if isinstance(v, np.ndarray) and len(v) == len(P["grid"]) else v)
+                                      for k, v in P.items()} | {"grid": P["grid"][m]}))
+            return out
+        variants.append(("mark subset: last-trade prices", same_window(pairs), cost, None))
+        variants.append(("mark subset: MARK prices", [p for p in mark_pairs if p[0] in labs], cost, None))
+        variants.append(("mark subset: MARK prices, 1 h late", [p for p in mark_pairs if p[0] in labs], cost,
+                         lambda P: shift(P, 1)))
     rows = []
     for name, ps, c, mut in variants:
         r = base if (name == "base") else _evaluate(ps, cell, c, split, mut)
