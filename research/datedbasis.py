@@ -406,11 +406,12 @@ def _perp_inputs(root: Path, venue: str, b: str, grid: pd.DatetimeIndex, Iv: np.
 
 # ── simulation cores ───────────────────────────────────────────────────────────
 @njit(cache=True)
-def _carry_core(B, TAU, LAST, SETOK, entry_ann, exit_ann, pick_best, dmin_y, c_in, c_out, c_settle):
+def _carry_core(B, Bd, TAU, LAST, SETOK, entry_ann, exit_ann, pick_best, dmin_y, c_in, c_out, c_settle):
     """Long spot / short one quarterly at a time. Flat: among contracts with data and at least dmin_y years left, take
     the front one (pick_best=0) or the one with the highest annualised basis (1); enter if it clears entry_ann (%/yr).
     In: mark to market -(b_t - b_prev); settle at the contract's last bar; exit early if exit_ann > -1e8 and the
-    annualised basis falls to exit_ann with more than a day left. Returns hourly P&L and per-trade records."""
+    annualised basis falls to exit_ann with more than a day left. Decisions read Bd (B, or B seen late); fills and
+    marks use B. Returns hourly P&L and per-trade records."""
     T, K = B.shape
     pnl = np.zeros(T)
     t_in = np.zeros(T, np.int64)
@@ -435,8 +436,9 @@ def _carry_core(B, TAU, LAST, SETOK, entry_ann, exit_ann, pick_best, dmin_y, c_i
                 n += 1
                 pos = -1
                 continue
-            if exit_ann > -1e8 and not np.isnan(bn) and TAU[t, pos] > 1.0 / 365:
-                if bn / 1e4 / TAU[t, pos] * 100 <= exit_ann:
+            bd = Bd[t, pos]
+            if exit_ann > -1e8 and not np.isnan(bd) and not np.isnan(bn) and TAU[t, pos] > 1.0 / 365:
+                if bd / 1e4 / TAU[t, pos] * 100 <= exit_ann:
                     pnl[t] -= c_out
                     t_out[n] = t
                     how[n] = 2
@@ -445,14 +447,14 @@ def _carry_core(B, TAU, LAST, SETOK, entry_ann, exit_ann, pick_best, dmin_y, c_i
             continue
         best, best_v = -1, -1e18
         for k in range(K):
-            if t >= LAST[k] or np.isnan(B[t, k]) or TAU[t, k] < dmin_y:
+            if t >= LAST[k] or np.isnan(B[t, k]) or np.isnan(Bd[t, k]) or TAU[t, k] < dmin_y:
                 continue
-            v = -TAU[t, k] if pick_best == 0 else B[t, k] / 1e4 / TAU[t, k] * 100
+            v = -TAU[t, k] if pick_best == 0 else Bd[t, k] / 1e4 / TAU[t, k] * 100
             if v > best_v:
                 best, best_v = k, v
         if best < 0:
             continue
-        a_ = B[t, best] / 1e4 / TAU[t, best] * 100
+        a_ = Bd[t, best] / 1e4 / TAU[t, best] * 100
         if a_ >= entry_ann:
             pos = best
             bprev = B[t, best]
@@ -485,7 +487,7 @@ def _perp_core(pb, fpay):
 
 
 @njit(cache=True)
-def _switch_core(B, TAU, LAST, SETOK, pb, fpay, fc, hurdle, dmin_y, c_switch, c_settle):
+def _switch_core(B, Bd, TAU, LAST, SETOK, pb, fpay, fc, hurdle, dmin_y, c_switch, c_settle):
     """Always long spot; hedge with the perp, or with the quarterly paying the most when its annualised basis beats the
     trailing 7-day funding (annualised) by `hurdle` %/yr; back to the perp when it falls below funding - hurdle, or at
     settlement. Returns hourly P&L and the share of hours hedged with a quarterly."""
@@ -518,9 +520,9 @@ def _switch_core(B, TAU, LAST, SETOK, pb, fpay, fc, hurdle, dmin_y, c_switch, c_
         if k_ < 0:
             best, best_v = -1, -1e18
             for k in range(K):
-                if t >= LAST[k] or np.isnan(B[t, k]) or TAU[t, k] < dmin_y:
+                if t >= LAST[k] or np.isnan(B[t, k]) or np.isnan(Bd[t, k]) or TAU[t, k] < dmin_y:
                     continue
-                v = B[t, k] / 1e4 / TAU[t, k] * 100
+                v = Bd[t, k] / 1e4 / TAU[t, k] * 100
                 if v > best_v:
                     best, best_v = k, v
             if best >= 0 and best_v - fc[t] >= hurdle:
@@ -528,8 +530,8 @@ def _switch_core(B, TAU, LAST, SETOK, pb, fpay, fc, hurdle, dmin_y, c_switch, c_
                 bprev = B[t, best]
                 pnl[t] -= c_switch
                 switches += 1
-        elif not np.isnan(B[t, k_]) and TAU[t, k_] > 1.0 / 365:
-            if B[t, k_] / 1e4 / TAU[t, k_] * 100 < fc[t] - hurdle:
+        elif not np.isnan(Bd[t, k_]) and TAU[t, k_] > 1.0 / 365:
+            if Bd[t, k_] / 1e4 / TAU[t, k_] * 100 < fc[t] - hurdle:
                 pnl[t] -= c_switch
                 k_ = -1
                 switches += 1
@@ -587,27 +589,47 @@ def _venues(a):
 
 
 def cmd_coverage(a) -> int:
+    """Contracts per venue, and whether each one converged. In its last minutes a future tracks its settlement price,
+    which is an AVERAGE of the venue's index over the last 30 or 60 minutes, not the index at 08:00; so the last close
+    is compared with the index close and with two hourly-data proxies of those averages."""
     root = Path(a.data).expanduser()
-    rows = []
+    rows, per = [], []
     for v in _venues(a):
         for b in _bases(a):
             M = _matrix(root, v, b)
             if M is None:
                 continue
-            last_b = np.array([M["B"][M["LAST"][k], k] for k in range(len(M["exps"]))])
-            ok = M["SETOK"]
+            I = M["I"]
+            got = []
+            for k in range(len(M["exps"])):
+                L = M["LAST"][k]
+                bl = M["B"][L, k]
+                if not M["SETOK"][k] or L < 1 or not np.isfinite(bl) or not np.isfinite(I[L - 1]):
+                    continue
+                F = I[L] * np.exp(bl / 1e4)
+                c = (bl, 1e4 * np.log(F / (0.5 * (I[L - 1] + I[L]))), 1e4 * np.log(F / (0.25 * I[L - 1] + 0.75 * I[L])))
+                got.append(c)
+                per.append({"venue": v, "sym": b, "expiry": f"{M['exps'][k]:%Y-%m-%d}", "vs_close": c[0],
+                            "vs_1h_avg": c[1], "vs_30m_avg": c[2], "best": min(abs(c[1]), abs(c[2])),
+                            "index_last_hour_bp": 1e4 * np.log(I[L] / I[L - 1])})
+            G = np.abs(np.array(got)) if got else np.full((1, 3), np.nan)
+            best = np.nanmin(G[:, 1:], axis=1)
             rows.append({"venue": v, "sym": b, "index": M["ref"], "contracts": len(M["exps"]),
                          "first": f"{M['exps'][0]:%Y-%m-%d}", "last": f"{M['exps'][-1]:%Y-%m-%d}",
-                         "hours": int(np.isfinite(M["B"]).sum()), "ended_early": int((~ok).sum()),
-                         "conv_med_bp": float(np.nanmedian(np.abs(last_b[ok]))) if ok.any() else np.nan,
-                         "conv_max_bp": float(np.nanmax(np.abs(last_b[ok]))) if ok.any() else np.nan,
-                         "flag": "NOT-CONVERGING" if ok.any() and np.nanmax(np.abs(last_b[ok])) > 30 else ""})
+                         "hours": int(np.isfinite(M["B"]).sum()), "not_settled": int((~M["SETOK"]).sum()),
+                         "vs_close_med": float(np.nanmedian(G[:, 0])), "vs_1h_avg_med": float(np.nanmedian(G[:, 1])),
+                         "vs_30m_avg_med": float(np.nanmedian(G[:, 2])), "best_max": float(np.nanmax(best)),
+                         "flag": "CHECK" if np.nanmax(best) > 30 else ""})
     _fmt()
     R = pd.DataFrame(rows)
-    print("contracts per venue; conv = basis to the index in the contract's last hour (should be a few bp: the "
-          "settlement price\nis an average of the venue's own index, which differs slightly from the Binance index used "
-          "here); ended_early = data stops > 2 h before expiry")
+    print("contracts per venue; |basis| in the contract's last hour, bp: vs the index close, vs the last-hour average "
+          "(Binance, OKX),\nvs the last-30-minute average (Deribit, Bybit). Each venue settles on its OWN index, so a few "
+          "bp remain. not_settled = still trading or data stops > 2 h early")
     print(R.to_string(index=False) if len(R) else "   nothing: run download")
+    if per:
+        Pt = pd.DataFrame(per).sort_values("best", ascending=False)
+        print("\nworst contracts (by the better of the two averages)")
+        print(Pt.head(12).to_string(index=False))
     return 0
 
 
@@ -624,7 +646,8 @@ def cmd_basis(a) -> int:
             ok = np.isfinite(B) & (TAU > 14 / 365.25) & (np.arange(len(grid))[:, None] < LAST[None, :])
             k = np.argmin(np.where(ok, TAU, np.inf), axis=1)   # front = nearest contract with > 14 days left
             r_ = np.arange(len(grid))
-            ann = np.where(ok.any(axis=1), B[r_, k] / 1e4 / TAU[r_, k] * 100, np.nan)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                ann = np.where(ok.any(axis=1), B[r_, k] / 1e4 / TAU[r_, k] * 100, np.nan)
             sr = pd.Series(ann, index=grid)
             cols[v] = sr.groupby(sr.index.to_period("Q")).median()
             q = sr.dropna()
@@ -667,16 +690,54 @@ def _years(mask_hours: int) -> float:
     return max(mask_hours / 8760, 1e-9)
 
 
+def _lagged(x: np.ndarray, k: int) -> np.ndarray:
+    """What was known k hours ago (NaN for the first k hours); k = 0 returns x."""
+    if k == 0:
+        return x
+    out = np.full_like(x, np.nan)
+    out[k:] = x[:-k]
+    return out
+
+
+def _carry_run(M, cell, lag, dmin, costs, split):
+    e, x, pbst = cell
+    c_in, c_out, c_set = costs
+    pnl, t_in, t_out, k_of, ann_in, gross, how = _carry_core(M["B"], _lagged(M["B"], lag), M["TAU"], M["LAST"],
+                                                             M["SETOK"], e, x, pbst, dmin, c_in, c_out, c_set)
+    g = M["grid"]
+    h2 = g >= split
+    sel = g[t_in] >= split
+    held = np.zeros(len(g), bool)
+    for i, j in zip(t_in, t_out):
+        held[i + 1:j + 1] = True
+    row = {"trades": int(sel.sum()), "ann_at_entry": float(ann_in[sel].mean()) if sel.any() else np.nan,
+           "net_bp/tr": float((gross[sel] - c_in - np.where(how[sel] == 1, c_set, c_out)).mean()) if sel.any() else np.nan,
+           "days/tr": float(((t_out[sel] - t_in[sel]) / 24).mean()) if sel.any() else np.nan,
+           "in_pos_%": 100 * float(held[h2].mean()), "yield_%/yr": float(pnl[h2].sum()) / 100 / _years(int(h2.sum())),
+           "while_in_%/yr": float(pnl[h2].sum()) / 100 / _years(int((held & h2).sum())) if (held & h2).any() else np.nan,
+           "settled/early/gap": f"{int((how[sel] == 1).sum())}/{int((how[sel] == 2).sum())}/{int((how[sel] == 3).sum())}"}
+    return row, pnl
+
+
+def _cell_name(cell) -> str:
+    e, x, pbst = cell
+    return (f"enter >= {e:g}%, " + ("hold to expiry" if x <= -1e8 else f"exit <= {x:g}%") + ", "
+            + ("best contract" if pbst else "front"))
+
+
 def cmd_carry(a) -> int:
     root = Path(a.data).expanduser()
-    c_in, c_out, c_set = _costs(a)
+    costs = _costs(a)
+    c_in, c_out, c_set = costs
     dmin = a.dmin_days / 365.25
     _fmt()
     print(f"CASH-AND-CARRY  long spot (index) / short a quarterly. Costs: entry/early exit {c_in:g} bp, settlement "
           f"{c_set:g} bp\n  (spot {a.fee_spot:g} + futures {a.fee_fut:g} + slippage {a.slip_bp:g} per leg; delivery "
           f"{a.fee_deliv:g}); no entry with < {a.dmin_days:g} days left. Yields are %/yr on notional, unlevered; with "
-          f"financing at f, subtract f x time in position.")
-    allrows, yearly = [], []
+          f"financing at f, subtract f x time in position.\n  Timed rules are chosen on the first half with fills 1 h "
+          f"after the signal (last-trade closes of thin futures bounce; a rule that trades the bounce looks great on "
+          f"same-bar fills).")
+    rows, rows2, yearly = [], [], []
     for v in _venues(a):
         mats = {b: _matrix(root, v, b) for b in _bases(a)}
         mats = {b: M for b, M in mats.items() if M is not None}
@@ -688,72 +749,69 @@ def cmd_carry(a) -> int:
         for cell in _carry_cells(a):
             tot = 0.0
             for M in mats.values():
-                pnl, *_ = _carry_core(M["B"], M["TAU"], M["LAST"], M["SETOK"], cell[0], cell[1], cell[2], dmin,
-                                      c_in, c_out, c_set)
+                pnl, *_ = _carry_core(M["B"], _lagged(M["B"], 1), M["TAU"], M["LAST"], M["SETOK"], cell[0], cell[1],
+                                      cell[2], dmin, c_in, c_out, c_set)
                 tot += pnl[M["grid"] < split].sum()
             if tot > best_v:
                 best, best_v = cell, tot
-        e, x, pbst = best
-        print(f"\n{v}: cell chosen on the first half (before {split.date()}): enter at >= {e:g}%/yr, "
-              f"{'hold to expiry' if x <= -1e8 else f'exit early at <= {x:g}%/yr'}, "
-              f"{'highest-paying contract' if pbst else 'front contract'}")
+        always = (-1e9, -1e9, 0)
         for b, M in mats.items():
-            pnl, t_in, t_out, k_of, ann_in, gross, how = _carry_core(M["B"], M["TAU"], M["LAST"], M["SETOK"], e, x,
-                                                                     pbst, dmin, c_in, c_out, c_set)
             g = M["grid"]
             h2 = g >= split
-            sel = g[t_in] >= split
-            held = np.zeros(len(g), bool)
-            for i, j in zip(t_in, t_out):
-                held[i + 1:j + 1] = True
+            for name, cell, lag in (("always in: front, hold to expiry", always, 0),
+                                    (f"timed ({_cell_name(best)}), 1 h late", best, 1),
+                                    ("   same rule, same-bar fills", best, 0)):
+                r, pnl = _carry_run(M, cell, lag, dmin, costs, split)
+                rows.append({"venue": v, "sym": b, "variant": name, **r})
+                if name.startswith("always"):
+                    yr = pd.Series(pnl, index=g).groupby(g.year).sum() / 100
+                    hrs = pd.Series(1, index=g).groupby(g.year).sum()
+                    for y in yr.index:
+                        yearly.append({"venue": v, "sym": b, "year": y, "what": "dated", "v": yr[y] / _years(int(hrs[y]))})
             P = _perp_inputs(root, v, b, g, M["I"])
-            row = {"venue": v, "sym": b, "trades": int(sel.sum()),
-                   "ann_at_entry": float(ann_in[sel].mean()) if sel.any() else np.nan,
-                   "net_bp/tr": float((gross[sel] - c_in - np.where(how[sel] == 1, c_set, c_out)).mean())
-                   if sel.any() else np.nan,
-                   "days/tr": float(((t_out[sel] - t_in[sel]) / 24).mean()) if sel.any() else np.nan,
-                   "in_pos_%": 100 * float(held[h2].mean()),
-                   "yield_%/yr": float(pnl[h2].sum()) / 100 / _years(int(h2.sum())),
-                   "while_in_%/yr": float(pnl[h2].sum()) / 100 / _years(int((held & h2).sum()))
-                   if (held & h2).any() else np.nan,
-                   "settled/early/gap": f"{int((how[sel] == 1).sum())}/{int((how[sel] == 2).sum())}/"
-                                        f"{int((how[sel] == 3).sum())}"}
-            if P is not None:
-                pp = _perp_core(P["pb"], P["fpay"])
-                ok = h2 & np.isfinite(P["pb"])
-                row["perp_carry_%/yr"] = float(np.nansum(pp[ok])) / 100 / _years(int(ok.sum()))
-                for hurdle in (a.hurdle,):
-                    sp, share, nsw = _switch_core(M["B"], M["TAU"], M["LAST"], M["SETOK"], P["pb"], P["fpay"], P["fc"],
-                                                  hurdle, dmin, 2 * a.fee_fut + 2 * a.slip_bp,
-                                                  a.fee_deliv + a.fee_fut + a.slip_bp)
-                    row["switch_%/yr"] = float(np.nansum(sp[ok])) / 100 / _years(int(ok.sum()))
-                    row["switch_dated_%"] = 100 * share
-                    row["switches"] = nsw
-            allrows.append(row)
-            yr = pd.Series(pnl, index=g).groupby(g.year).sum() / 100
+            if P is None:
+                continue
+            ok = h2 & np.isfinite(P["pb"])
+            pp = _perp_core(P["pb"], P["fpay"])
+            r2 = {"venue": v, "sym": b, "split": f"{split.date()}",
+                  "perp_carry_%/yr": float(np.nansum(pp[ok])) / 100 / _years(int(ok.sum()))}
+            for lag in (0, 1):
+                sp, share, nsw = _switch_core(M["B"], _lagged(M["B"], lag), M["TAU"], M["LAST"], M["SETOK"], P["pb"],
+                                              P["fpay"], _lagged(P["fc"], lag), a.hurdle, dmin,
+                                              2 * a.fee_fut + 2 * a.slip_bp, a.fee_deliv + a.fee_fut + a.slip_bp)
+                tag = "same bar" if lag == 0 else "1 h late"
+                r2[f"switch_%/yr ({tag})"] = float(np.nansum(sp[ok])) / 100 / _years(int(ok.sum()))
+                if lag == 1:
+                    r2["dated_share_%"] = 100 * share
+                    r2["switches"] = nsw
+                    yr = pd.Series(sp, index=g).groupby(g.year).sum() / 100
+                    hrs = pd.Series(1, index=g).groupby(g.year).sum()
+                    for y in yr.index:
+                        yearly.append({"venue": v, "sym": b, "year": y, "what": "switch", "v": yr[y] / _years(int(hrs[y]))})
+            rows2.append(r2)
+            py = pd.Series(pp, index=g).groupby(g.year).sum() / 100
             hrs = pd.Series(1, index=g).groupby(g.year).sum()
-            for y in yr.index:
-                yearly.append({"venue": v, "sym": b, "year": y, "carry_%/yr": yr[y] / _years(int(hrs[y]))})
-            if P is not None:
-                pp = _perp_core(P["pb"], P["fpay"])
-                py = pd.Series(pp, index=g).groupby(g.year).sum() / 100
-                for y in py.index:
-                    yearly.append({"venue": v, "sym": b, "year": y, "perp_%/yr": py[y] / _years(int(hrs[y]))})
-    if not allrows:
+            for y in py.index:
+                yearly.append({"venue": v, "sym": b, "year": y, "what": "perp", "v": py[y] / _years(int(hrs[y]))})
+    if not rows:
         print("nothing: run download")
         return 1
-    print("\n1. second half. yield = all P&L / all hours (idle hours earn 0); while_in = per hour in position; "
-          "perp_carry = long spot / short\n   Binance perp over the same hours; switch = hedge with whichever pays more "
-          f"(quarterly when its basis beats trailing 7-day funding by {a.hurdle:g}%/yr)")
-    print(pd.DataFrame(allrows).to_string(index=False))
+    print("\n1. second half of each venue's history. yield = all P&L / all hours (idle hours earn 0); while_in = per "
+          "hour in position;\n   settled/early/gap = how trades ended")
+    print(pd.DataFrame(rows).to_string(index=False))
+    if rows2:
+        print(f"\n2. the perp alternative over the same hours: perp_carry = long spot / short the Binance perp; switch = "
+              f"always long spot, hedged with the\n   quarterly when its annualised basis beats trailing 7-day funding "
+              f"by {a.hurdle:g}%/yr, otherwise with the perp")
+        print(pd.DataFrame(rows2).to_string(index=False))
     Y = pd.DataFrame(yearly)
     if len(Y):
-        Y = Y.groupby(["sym", "venue", "year"]).first().reset_index()
-        print("\n2. by calendar year, whole period (the cell was chosen on the first half): carry vs perp carry, %/yr")
-        piv = Y.pivot_table(index=["sym", "year"], columns="venue", values=["carry_%/yr", "perp_%/yr"])
+        print("\n3. by calendar year, whole period, %/yr: dated = always in the front quarterly; perp = perp carry; "
+              "switch = 1 h late")
+        piv = Y.pivot_table(index=["sym", "year"], columns=["what", "venue"], values="v")
         print(piv.to_string())
     out = root / "carry.csv"
-    pd.DataFrame(allrows).to_csv(out, index=False)
+    pd.DataFrame(rows).to_csv(out, index=False)
     print(f"\nsaved {out}")
     return 0
 
@@ -922,7 +980,7 @@ def cmd_selftest(a) -> int:
     pd.DataFrame({"ts": msf, "close": I, "vol": 1}).to_csv(root / "binance_um" / "BTC_perp.csv.gz", index=False)
     pd.DataFrame({"ts": fts, "rate": 0.05 / 1095}).to_csv(root / "binance_um" / "BTC_funding.csv.gz", index=False)
     M = _matrix(root, "binance_um", "BTC")
-    pnl, t_in, t_out, k_of, ann_in, gross, how = _carry_core(M["B"], M["TAU"], M["LAST"], M["SETOK"], 0.0, -1e9, 0,
+    pnl, t_in, t_out, k_of, ann_in, gross, how = _carry_core(M["B"], M["B"], M["TAU"], M["LAST"], M["SETOK"], 0.0, -1e9, 0,
                                                              7 / 365.25, 0.0, 0.0, 0.0)
     exp_gross = sum(M["B"][i, k] - M["B"][j, k] for i, j, k in zip(t_in, t_out, k_of))
     yld = pnl.sum() / 100 / (len(M["grid"]) / 8760)
@@ -935,15 +993,24 @@ def cmd_selftest(a) -> int:
     B1 = np.full((50, 1), 100.0)
     B1[10:, 0] = 60.0
     TAU1 = np.full((50, 1), 0.25)
-    p1, ti1, *_ = _carry_core(B1, TAU1, np.array([49]), np.array([True]), 0.0, -1e9, 0, 0.0, 0.0, 0.0, 0.0)
+    p1, ti1, *_ = _carry_core(B1, B1, TAU1, np.array([49]), np.array([True]), 0.0, -1e9, 0, 0.0, 0.0, 0.0, 0.0)
     B2 = B1.copy()
     B2[:10, 0] = np.nan                                       # contract appears at t=10 already at 60: nothing earned
-    p2, ti2, *_ = _carry_core(B2, TAU1, np.array([49]), np.array([True]), 0.0, -1e9, 0, 0.0, 0.0, 0.0, 0.0)
+    p2, ti2, *_ = _carry_core(B2, B2, TAU1, np.array([49]), np.array([True]), 0.0, -1e9, 0, 0.0, 0.0, 0.0, 0.0)
     ok_all.append(("no look-ahead: entered at t=1 earns the 40 bp drop, entered at the drop earns nothing",
                    abs(p1.sum() - 40.0) < 1e-9 and abs(p2.sum()) < 1e-9 and ti2[0] == 10))
+    # 4b) a timed rule on a noisy close: same-bar fills harvest the noise, fills 1 h late do not
+    rng2 = np.random.default_rng(7)
+    Bn = (100.0 + rng2.normal(0, 20, 4000)).reshape(-1, 1)
+    TAUn = np.full((4000, 1), 0.25)
+    pn0, tn0, *_ = _carry_core(Bn, Bn, TAUn, np.array([3999]), np.array([True]), 6.0, 2.0, 0, 0.0, 0.0, 0.0, 0.0)
+    pn1, tn1, *_ = _carry_core(Bn, _lagged(Bn, 1), TAUn, np.array([3999]), np.array([True]), 6.0, 2.0, 0, 0.0, 0.0,
+                               0.0, 0.0)
+    ok_all.append((f"noise in the close: same-bar fills {pn0.sum():+,.0f} bp over {len(tn0)} trades, 1 h late "
+                   f"{pn1.sum():+,.0f} bp over {len(tn1)}", pn0.sum() > 1000 and abs(pn1.sum()) < 0.25 * pn0.sum()))
     # 5) switch: dated 10%/yr vs funding 5%/yr -> mostly dated, beats the perp carry
     P = _perp_inputs(root, "binance_um", "BTC", M["grid"], M["I"])
-    sp, share, nsw = _switch_core(M["B"], M["TAU"], M["LAST"], M["SETOK"], P["pb"], P["fpay"], P["fc"], 2.0,
+    sp, share, nsw = _switch_core(M["B"], M["B"], M["TAU"], M["LAST"], M["SETOK"], P["pb"], P["fpay"], P["fc"], 2.0,
                                   7 / 365.25, 0.0, 0.0)
     pp = _perp_core(P["pb"], P["fpay"])
     yrs = len(M["grid"]) / 8760
