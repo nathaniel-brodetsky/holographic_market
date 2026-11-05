@@ -23,6 +23,8 @@ fundspread.py -- funding trades where "both legs get paid", on public data (ccxt
   python research/fundspread.py verify                       # data integrity, cross-venue sanity, accounting
   python research/fundspread.py robust                       # one configuration under every stress
   python research/fundspread.py download --only-mark         # mark-price candles, for the gap check in `robust`
+  python research/fundspread.py deepdive --lagger htx        # realistic case vs always-in, by quarter/symbol, tails
+  python research/fundspread.py htxraw                       # raw HTX funding records vs what is stored (network)
   python research/fundspread.py selftest
 
 The forecast of the next funding is the last print (live trading would use the venue's predicted rate).
@@ -604,8 +606,62 @@ def cmd_coverage(a) -> int:
     return 0
 
 
-# ── selftest ───────────────────────────────────────────────────────────────────
 # ── verification ───────────────────────────────────────────────────────────────
+def _stamp_alignment(pv: pd.Series, pb: pd.Series, f: pd.Series):
+    """Correlation of each funding print with the mean price gap (this venue vs a reference, bp) over the closes in
+    (T-16h, T-8h], (T-8h, T] and (T, T+8h] around its timestamp T. Bars are labelled by their open, so bar t closes
+    at t+1h. Returns the three correlations, or None when there is too little data or no variation."""
+    if not len(pv) or not len(pb) or len(f) < 100:
+        return None
+    j = pd.concat([pv.groupby(pv.index.floor("h")).last(), pb.groupby(pb.index.floor("h")).last()],
+                  axis=1, join="inner").dropna()
+    if len(j) < 500:
+        return None
+    s = 1e4 * np.log(j.iloc[:, 0] / j.iloc[:, 1])
+    s = s.reindex(pd.date_range(s.index.min(), s.index.max(), freq="h"))
+    m = s.rolling(8, min_periods=6).mean()                    # m[t]: closes of bars t-7..t, i.e. (t-7h, t+1h]
+    T = f.index.floor("h")
+    x = pd.DataFrame({"r": 1e4 * f.to_numpy(), "a": m.shift(9).reindex(T).to_numpy(),
+                      "b": m.shift(1).reindex(T).to_numpy(), "c": m.shift(-7).reindex(T).to_numpy()}).dropna()
+    if len(x) < 100 or x.r.std() == 0:
+        return None
+    return tuple(float(x.r.corr(x[c])) for c in ("a", "b", "c"))
+
+
+def _late(P, k: int = 1):
+    """Signals (funding forecast, price-gap z, validity) arrive k hours late; prices and payments do not move."""
+    g = np.r_[np.zeros(k), P["gfc"][:-k]]
+    zz = np.r_[np.zeros(k), P["z"][:-k]]
+    vv = np.r_[np.zeros(k, bool), P["valid"][:-k]] & P["valid"]
+    return P["s"], zz, g, P["fpay"], vv
+
+
+def _fund_late(P, k: int = 1):
+    s, z, g, fp, vv = _late(P, k)
+    return np.zeros_like(s), z, g, fp, vv
+
+
+def _fund_late_clip(c: float):
+    """Funding only, 1 h late, and every payment on each leg clipped to +-c bp: what is left without the fat tail."""
+    def f(P):
+        s, z, g, _, vv = _late(P)
+        payG = P["payG"]
+        payL = payG - P["fpay"]
+        return np.zeros_like(s), z, g, np.clip(payG, -c, c) - np.clip(payL, -c, c), vv
+    return f
+
+
+def _usd_vol_daily(path: Path, days: int = 90) -> float:
+    """Median daily traded value over the last `days` days: candle volume x close (ccxt base units; check per venue)."""
+    k, v = _read(path, "close"), _read(path, "vol")
+    if not len(k) or not len(v):
+        return np.nan
+    u = (k * v).dropna()
+    d = u.groupby(u.index.floor("D")).sum()
+    d = d[d.index >= d.index.max() - pd.Timedelta(days=days)]
+    return float(d.median()) if len(d) else np.nan
+
+
 def cmd_verify(a) -> int:
     """Data integrity per venue and symbol, cross-venue sanity against Binance, and the P&L accounting identity."""
     root = Path(a.data).expanduser()
@@ -656,9 +712,10 @@ def cmd_verify(a) -> int:
             if len(f):
                 gh = f.index.to_series().diff().dt.total_seconds().div(3600).round()
                 mode = float(gh.mode().iloc[0]) if len(gh.dropna()) else np.nan
+                sec = f.index.minute * 60 + f.index.second            # a second or two past the hour is still on it
                 r.update(fund_from=f.index.min().strftime("%Y-%m-%d"), prints=len(f), interval_h=mode,
                          irregular_pct=100 * float((gh.dropna() != mode).mean()) if len(gh.dropna()) else np.nan,
-                         off_hour_pct=100 * float((f.index.minute + f.index.second > 0).mean()),
+                         off_hour_pct=100 * float((np.minimum(sec, 3600 - sec) > 60).mean()),
                          rate_absmax_bp=1e4 * float(f.abs().max()), mean_bp_per_8h=1e4 * float(f.mean()) * 8 / (mode or 8))
                 if len(ref_f) and v != "binance":
                     fd = f.groupby(f.index.floor("D")).sum()
@@ -672,6 +729,8 @@ def cmd_verify(a) -> int:
                     flags.append("FUNDING-EXTREME")
                 if r["off_hour_pct"] > 1:
                     flags.append("PRINT-TIMES")
+                if len(k) and f.index.max() > k.index.max() + pd.Timedelta(hours=2):
+                    flags.append("FUTURE-PRINT")                      # a print stamped after the last candle
             if len(m) and len(k):
                 j = pd.concat([k.groupby(k.index.floor("h")).last(), m.groupby(m.index.floor("h")).last()],
                               axis=1, join="inner").dropna()
@@ -700,6 +759,26 @@ def cmd_verify(a) -> int:
         f = _read(root / v / "BTC_funding.csv.gz", "rate")
         if len(f):
             print(f"   {v:8s} " + "  ".join(t.strftime("%Y-%m-%d %H:%M:%S") for t in f.index[:4]))
+    print("\n3c. what does a funding timestamp mean? Correlation of each print with the mean price gap (this venue's perp "
+          "vs the reference perp)\n    in the 8 h before T-8, the 8 h before T, and the 8 h after T. Stamped at "
+          "settlement -> the middle window wins.\n    The window after T winning means the stamp is the START of the "
+          "period: booking the print at T would be look-ahead.\n    (median over symbols; reference Binance, Bybit "
+          "for Binance itself)")
+    al = []
+    for v in venues:
+        ref_v = "bybit" if v == "binance" else "binance"
+        c3 = [x for x in (_stamp_alignment(_read(root / v / f"{b}_perp1h.csv.gz", "close"),
+                                           _read(root / ref_v / f"{b}_perp1h.csv.gz", "close"),
+                                           _read(root / v / f"{b}_funding.csv.gz", "rate")) for b in _bases(a)) if x]
+        if not c3:
+            continue
+        m3 = np.nanmedian(np.array(c3), axis=0)
+        wins = np.bincount(np.nanargmax(np.nan_to_num(np.array(c3), nan=-9), axis=1), minlength=3)
+        verdict = ["computed a period earlier (known in advance: conservative)", "settlement (as booked)",
+                   "START OF PERIOD: LOOK-AHEAD"][int(np.nanargmax(m3))]
+        al.append({"venue": v, "symbols": len(c3), "T-16..T-8": m3[0], "T-8..T": m3[1], "T..T+8": m3[2],
+                   "symbols won by each window": f"{wins[0]}/{wins[1]}/{wins[2]}", "stamp means": verdict})
+    print(pd.DataFrame(al).to_string(index=False) if al else "   not enough data")
     # accounting identity on every pair: hourly P&L sums to funding + gap - fees per trade
     leaders = [v for v in a.leaders.split(",") if v]
     laggers = [v for v in a.laggers.split(",") if v]
@@ -900,6 +979,217 @@ def cmd_robust(a) -> int:
     return 0
 
 
+def cmd_deepdive(a) -> int:
+    """One lagger (default HTX) in the realistic case -- funding only, signals 1 h late -- against holding the spread
+    all the time; by quarter; by symbol; how much of the funding comes from large prints; how much it can take."""
+    root = Path(a.data).expanduser()
+    lag = a.lagger
+    costs = [float(x) for x in a.costs.split(",") if x]
+    v = [float(x) for x in (a.cell or "3,0,1,6").split(",")]
+    cell = (v[0], v[1], int(v[2]), int(v[3]))
+    pairs = []
+    for b in _bases(a):
+        for vL in (x for x in a.leaders.split(",") if x):
+            P = _pair_inputs(root, b, lag, vL)
+            if P is not None:
+                pairs.append((f"{b} {lag}/{vL}", P))
+    if not pairs:
+        print(f"no pairs with {lag}: run download")
+        return 1
+    t_all = pd.DatetimeIndex(sorted(set().union(*[set(p[1]["grid"][[0, -1]]) for p in pairs])))
+    split = pd.Timestamp(a.split) if a.split else t_all.min() + (t_all.max() - t_all.min()) / 2
+    print(f"DEEP DIVE  lagger {lag}, {len(pairs)} pairs; cell: entry {cell[0]:g} bp/8h, exit {cell[1]:g}, gap rule "
+          f"{'favourable' if cell[2] else 'any'}, wait {cell[3]} h; costs per side {costs} bp; second half from {split}")
+    pd.set_option("display.width", 260)
+    pd.set_option("display.max_columns", 40)
+    pd.set_option("display.max_rows", 500)
+    pd.set_option("display.float_format", lambda x: f"{x:,.2f}")
+
+    REAL = "funding only, signals 1 h late  <- realistic"
+    variants = [
+        ("as backtested: last-trade price gap, same bar", pairs, None),
+        ("funding only", pairs, lambda P: (np.zeros_like(P["s"]), P["z"], P["gfc"], P["fpay"], P["valid"])),
+        (REAL, pairs, _fund_late),
+        ("   same, signals 2 h late", pairs, lambda P: _fund_late(P, 2)),
+        ("   same, every print clipped to +-5 bp per leg", pairs, _fund_late_clip(5.0)),
+        ("   same, every print clipped to +-2 bp per leg", pairs, _fund_late_clip(2.0)),
+        ("   same, Binance as the only leader", [p for p in pairs if p[0].endswith("/binance")], _fund_late),
+    ]
+    rows, keep = [], {}
+    for name, ps, mut in variants:
+        row = {"variant": name, "pairs": len(ps)}
+        for c in costs:
+            r = _evaluate(ps, cell, c, split, mut)
+            if not r:
+                break
+            keep[(name, c)] = r
+            if "trades" not in row:
+                row.update({"trades": r["trades"], "fund/tr": r["fund_bp/tr"], "gap/tr": r["gap_bp/tr"],
+                            "load95": r["load95"]})
+            row.update({f"net/tr@{c:g}": r["net_bp/tr"], f"t_day@{c:g}": r["t_day"], f"roc5x%@{c:g}": r["roc_5x_%yr"]})
+        rows.append(row)
+    # static: short the lagger and long the leader all the time (one round trip per pair), funding only
+    st, daily = [], []
+    for lab, P in pairs:
+        m = (P["grid"] >= split) & P["valid"]
+        if m.sum() < 24 * 30:
+            continue
+        F, yrs = float(P["fpay"][m].sum()), m.sum() / 8760
+        st.append({"pair": lab, "sym": lab.split()[0], "leader": lab.split("/")[1], "bp_8h": F / m.sum() * 8,
+                   **{f"roc{c:g}": (F - 2 * c) / 100 / yrs / (2 / 5) for c in costs}})
+        daily.append(pd.Series(np.where(m, P["fpay"], 0.0), index=P["grid"]))
+    S = pd.DataFrame(st)
+    if len(S):
+        Dd = pd.concat(daily, axis=1).fillna(0).sum(axis=1)
+        Dd = Dd.groupby(Dd.index.floor("D")).sum()
+        Dd = Dd[Dd.index >= split.floor("D")]
+        t_st = Dd.mean() / (Dd.std(ddof=1) / np.sqrt(len(Dd))) if Dd.std() > 0 else np.nan
+        row = {"variant": "static: always short the lagger, long the leader", "pairs": len(S), "trades": len(S),
+               "fund/tr": np.nan, "gap/tr": np.nan, "load95": float(len(S))}
+        for c in costs:
+            row.update({f"net/tr@{c:g}": np.nan, f"t_day@{c:g}": t_st, f"roc5x%@{c:g}": S[f"roc{c:g}"].mean()})
+        rows.append(row)
+    print("\n1. second half. roc5x% = net per year on capital at 5x per leg (capital for the 95th-percentile number "
+          "of open pairs);\n   the static row needs capital for every pair all the time. t_day: daily P&L over all pairs.")
+    print(pd.DataFrame(rows).to_string(index=False))
+
+    rs = {c: keep.get((REAL, c)) for c in costs}
+    if not all(rs.values()):
+        return 0
+    cL, cH = costs[0], costs[-1]
+    T = rs[cH]["_T"].copy()
+    T["q"] = T.t.dt.to_period("Q")
+    Fh = pd.concat([pd.Series(np.where(P["valid"], P["fpay"], 0.0), index=P["grid"]) for _, P in pairs],
+                   axis=1).fillna(0).sum(axis=1)
+    Hh = pd.concat([pd.Series(P["valid"].astype(float), index=P["grid"]) for _, P in pairs], axis=1).fillna(0).sum(axis=1)
+    Dq = rs[cH]["_D"].groupby(rs[cH]["_D"].index.to_period("Q")).sum()
+    Fq, Hq = Fh.groupby(Fh.index.to_period("Q")).sum(), Hh.groupby(Hh.index.to_period("Q")).sum()
+    Q = T.groupby("q").agg(trades=("net", "size"), fund_tr=("fund", "mean"))
+    Q[f"net_tr@{cL:g}"] = Q.fund_tr - 2 * cL
+    Q[f"net_tr@{cH:g}"] = Q.fund_tr - 2 * cH
+    Q[f"timed bp/pair-day@{cH:g}"] = Dq.reindex(Q.index) / (Hq.reindex(Q.index) / 24)
+    Q["static bp/pair-day"] = Fq.reindex(Q.index) / (Hq.reindex(Q.index) / 24)
+    Q["static bp/8h"] = Fq.reindex(Q.index) / Hq.reindex(Q.index) * 8
+    Q["pairs"] = (Hq.reindex(Q.index) / (24 * 91)).round(1)
+    print(f"\n2. by quarter, realistic case (whole period; the cell was fixed in advance, quarters before {split.date()} "
+          f"were used to choose it)\n   timed = the strategy; static = always in. bp per pair-day is per unit of "
+          f"notional on each leg.")
+    print(Q.to_string())
+
+    T2 = T[T.t >= split]
+    G = T2.groupby("sym").agg(trades=("net", "size"), fund_tr=("fund", "mean"))
+    G[f"net_tr@{cH:g}"] = G.fund_tr - 2 * cH
+    G[f"net_bp@{cH:g}"] = T2.groupby("sym").net.sum()
+    if len(S):
+        G["static bp/8h"] = S.groupby("sym").bp_8h.mean()
+    G[f"{lag} $M/day"] = [_usd_vol_daily(root / lag / f"{b}_perp1h.csv.gz") / 1e6 for b in G.index]
+    G["binance $M/day"] = [_usd_vol_daily(root / "binance" / f"{b}_perp1h.csv.gz") / 1e6 for b in G.index]
+    G = G.sort_values(f"net_bp@{cH:g}", ascending=False)
+    print(f"\n3. by symbol, second half, realistic case at {cH:g} bp per side; traded value = median day of the last "
+          f"90 (candle volume x close)")
+    print(G.to_string())
+    ratio = (G[f"{lag} $M/day"] / G["binance $M/day"]).median()
+    print(f"   median {lag}/Binance traded value: {ratio:.3f}"
+          + ("   <- implausible: check the volume units of this venue" if np.isfinite(ratio) and not 0.002 < ratio < 5
+             else ""))
+
+    # where the funding comes from: size of the lagger's print in each bar we were paid
+    bins, labs = [1e-9, 1, 2, 5, 10, 30], ["no lagger print", "<=1 bp", "1-2", "2-5", "5-10", "10-30", ">30"]
+    acc, cnt, allc = np.zeros(7), np.zeros(7), []
+    for _, P in pairs:
+        s, z, g, fp, vv = _fund_late(P)
+        _, t_in, t_out, dirs, *_ = _core(s, z, g, fp, vv, cell[0], cell[1], cell[2], 0.0, True, True, cell[3])
+        for k in range(len(t_in)):
+            bars = np.arange(t_in[k] + 1, t_out[k] + 1)
+            bars = bars[P["grid"][bars] >= split]
+            if not len(bars):
+                continue
+            con = dirs[k] * fp[bars]
+            idx = np.digitize(np.abs(P["payG"][bars]), bins, right=True)
+            np.add.at(acc, idx, con)
+            np.add.at(cnt, idx, 1)
+            allc.append(con[con != 0])
+    tot = acc.sum()
+    print(f"\n4. where the funding P&L comes from (second half, realistic case): size of the {lag} print in the bar")
+    print(pd.DataFrame({"bucket": labs, "bars held": cnt.astype(int), "funding bp": acc,
+                        "share %": 100 * acc / tot if tot else np.nan}).to_string(index=False))
+    if allc:
+        cc = np.sort(np.concatenate(allc))[::-1]
+        top = cc[: max(1, len(cc) // 100)].sum()
+        print(f"   best 1% of paid bars: {100 * top / cc.sum():.0f}% of the funding P&L ({len(cc):,} paid bars)")
+
+    # capacity: 1% of the lagger's daily traded value per symbol, at the static rate
+    if len(S) and G[f"{lag} $M/day"].notna().any():
+        cap = 0.01 * G[f"{lag} $M/day"].fillna(0)
+        rate = S.groupby("sym").bp_8h.mean().reindex(cap.index).fillna(0)
+        usd = float((cap * 1e6 * rate.clip(lower=0) * 3 * 365 / 1e4).sum())
+        print(f"\n5. capacity guess: 1% of each symbol's daily {lag} traded value per position = ${cap.sum():,.1f}M "
+              f"notional per leg in total;\n   at the static funding gap that earns ~${usd / 1e6:,.2f}M a year before "
+              f"costs (one leader per symbol)")
+    return 0
+
+
+def cmd_htxraw(a) -> int:
+    """Raw HTX funding records next to what is stored: which field ccxt keeps, whether a 'realized' rate differs,
+    what the timestamp of the current record means. Needs the network (run it on the machine that downloads)."""
+    from datetime import datetime, timezone
+    root = Path(a.data).expanduser()
+    e = _ex("htx")
+    now = e.milliseconds()
+    fmt = lambda ms: datetime.fromtimestamp(int(ms) / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+    print(f"now {fmt(now)} UTC, ccxt {__import__('ccxt').__version__}")
+    for b in (x.strip() for x in a.raw_symbols.split(",") if x.strip()):
+        sym, _ = _resolve(e, b, spot=False)
+        if sym is None:
+            print(f"{b}: no perp")
+            continue
+        print(f"\n{b}  ({sym})")
+        try:
+            cur = _retry(e.fetch_funding_rate, sym)
+            ci = cur.get("info", {}) or {}
+            print("   current record: " + ", ".join(f"{k}={ci[k]}" + (f" ({fmt(ci[k])})" if "time" in k and ci[k] else "")
+                                                   for k in ci if k not in ("contract_code", "symbol")))
+        except Exception as err:                               # noqa: BLE001
+            print(f"   current record: ERROR {type(err).__name__}: {str(err)[:120]}")
+        try:
+            hist = _retry(e.fetch_funding_rate_history, sym, None, 100) or []
+        except Exception as err:                               # noqa: BLE001
+            print(f"   history: ERROR {type(err).__name__}: {str(err)[:120]}")
+            continue
+        if not hist:
+            print("   history: empty")
+            continue
+        H = pd.DataFrame([{"ts": r["timestamp"], "kept": r["fundingRate"],
+                           **{k: r["info"].get(k) for k in ("funding_rate", "realized_rate", "avg_premium_index")}}
+                          for r in hist]).sort_values("ts")
+        for k in ("funding_rate", "realized_rate", "avg_premium_index"):
+            H[k] = pd.to_numeric(H[k], errors="coerce")
+        print(f"   history: {len(H)} records {fmt(H.ts.min())} .. {fmt(H.ts.max())}; latest is "
+              f"{(H.ts.max() - now) / HOUR:+.1f} h from now; raw keys: {sorted(hist[-1]['info'].keys())}")
+        print("   last 3 raw: " + " | ".join(str(r["info"]) for r in hist[-3:]))
+        if H.realized_rate.notna().any():
+            d = 1e4 * (H.funding_rate - H.realized_rate)
+            print(f"   funding_rate - realized_rate: equal in {100 * (d.abs() < 1e-6).mean():.0f}% of records, "
+                  f"mean {d.mean():+.3f} bp, max |.| {d.abs().max():.3f} bp")
+        else:
+            print("   realized_rate: not in this endpoint")
+        if H.avg_premium_index.notna().any():
+            p = 1e4 * H.avg_premium_index
+            formula = p + np.clip(1.0 - p, -5.0, 5.0)        # premium + clamp(interest - premium, +-5 bp), interest 1 bp
+            dd = (1e4 * H.funding_rate - formula).abs()
+            print(f"   funding_rate vs premium + clamp(1 bp - premium, +-5 bp) of the same record: within 0.1 bp in "
+                  f"{100 * (dd < 0.1).mean():.0f}% (same-record premium -> the rate belongs to the period that ends at "
+                  f"its stamp)")
+        stored = _read(root / "htx" / f"{b}_funding.csv.gz", "rate")
+        if len(stored):
+            j = pd.concat([stored.rename("stored"),
+                           pd.Series(H.funding_rate.to_numpy(), index=pd.to_datetime(H.ts, unit="ms")).rename("raw")],
+                          axis=1, join="inner").dropna()
+            print(f"   stored file vs raw funding_rate on {len(j)} common stamps: max |diff| "
+                  f"{1e4 * (j.stored - j.raw).abs().max() if len(j) else float('nan'):.4f} bp")
+    return 0
+
+
 def cmd_selftest(a) -> int:
     import tempfile
     ok_all = []
@@ -985,6 +1275,26 @@ def cmd_selftest(a) -> int:
     ok_all.append(("robustness report runs on synthetic files", rc2 == 0))
     rc3 = cmd_verify(a)
     ok_all.append(("verify runs on synthetic files", rc3 == 0))
+    a.lagger, a.costs = "lag", "3,9"
+    rc4 = cmd_deepdive(a)
+    ok_all.append(("deep dive runs on synthetic files", rc4 == 0))
+    # 5) the timestamp test tells a settlement stamp from a start-of-period stamp
+    rng = np.random.default_rng(11)
+    n5 = 24 * 200
+    g5 = pd.date_range("2024-01-01", periods=n5, freq="h")
+    x5 = np.zeros(n5)
+    for i in range(1, n5):
+        x5[i] = 0.9 * x5[i - 1] + rng.normal(0, 3.0)          # this venue's premium over the reference, bp
+    pb5 = pd.Series(100.0, index=g5)
+    pv5 = pd.Series(100 * np.exp(x5 / 1e4), index=g5)
+    st5 = g5[g5.hour % 8 == 0][3:-3]
+    ix = g5.get_indexer(st5)
+    f_settle = pd.Series([1e-4 * x5[i - 8:i].mean() for i in ix], index=st5)   # premium of the period ending at T
+    f_start = pd.Series([1e-4 * x5[i:i + 8].mean() for i in ix], index=st5)    # stamped when the period starts
+    c_set, c_sta = _stamp_alignment(pv5, pb5, f_settle), _stamp_alignment(pv5, pb5, f_start)
+    ok_all.append((f"timestamp test: settlement stamp -> middle window ({c_set[1]:.2f} vs {c_set[2]:.2f}), "
+                   f"start stamp -> window after ({c_sta[2]:.2f} vs {c_sta[1]:.2f})",
+                   int(np.argmax(c_set)) == 1 and int(np.argmax(c_sta)) == 2))
     print()
     for name, ok in ok_all:
         print(f"   {'PASS' if ok else 'FAIL'}  {name}")
@@ -996,7 +1306,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("download", "coverage", "backtest", "carry", "selftest", "verify", "robust"):
+    for name in ("download", "coverage", "backtest", "carry", "selftest", "verify", "robust", "deepdive", "htxraw"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread")
         p.add_argument("--venues", default="binance,okx,bybit,gate,kucoin,htx,bitget",
@@ -1022,10 +1332,14 @@ def main() -> int:
         p.add_argument("--mark", action="store_true", help="download: also mark-price 1h candles (for `robust`)")
         p.add_argument("--only-mark", action="store_true", help="download: mark-price candles only")
         p.add_argument("--cell", default="", help="robust: fixed cell 'entry,exit,gaprule(0/1),wait_h' (default: chosen "
-                                                  "on the first half)")
+                                                  "on the first half; deepdive default 3,0,1,6)")
+        p.add_argument("--lagger", default="htx", help="deepdive: the lagger venue to take apart")
+        p.add_argument("--costs", default="3,9", help="deepdive: costs per side to report, bp (prime, standard)")
+        p.add_argument("--raw-symbols", default="BTC,ETH,DOGE,XRP,ENA,TIA", help="htxraw: symbols to fetch raw")
     a = ap.parse_args()
     return {"download": cmd_download, "coverage": cmd_coverage, "backtest": cmd_backtest, "carry": cmd_carry,
-            "selftest": cmd_selftest, "verify": cmd_verify, "robust": cmd_robust}[a.cmd](a)
+            "selftest": cmd_selftest, "verify": cmd_verify, "robust": cmd_robust, "deepdive": cmd_deepdive,
+            "htxraw": cmd_htxraw}[a.cmd](a)
 
 
 if __name__ == "__main__":
