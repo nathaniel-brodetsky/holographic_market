@@ -21,6 +21,7 @@ across venues.
   python research/datedbasis.py basis
   python research/datedbasis.py carry --fee-spot 7.5 --fee-fut 5 --fee-deliv 2 --slip-bp 1
   python research/datedbasis.py datedx --fee-fut 5 --fee-deliv 2 --slip-bp 1
+  python research/datedbasis.py risk --venues binance_cm,deribit,bybit_inv --symbols BTC,ETH --fin 7
   python research/datedbasis.py selftest
 
 P&L is in bp of notional per leg. Basis b = 1e4 ln(F / index); annualised = b / years to expiry. Decisions use the
@@ -1036,6 +1037,91 @@ def cmd_datedx(a) -> int:
     return 0
 
 
+def cmd_risk(a) -> int:
+    """How much leverage a cash-and-carry takes. (1) Same venue or prime-broker cross-margin: price risk nets out and
+    what is left is the basis widening against the short future before it converges: worst move per contract held.
+    (2) Futures leg margined on its own (USDT at the exchange, netting at the PB too slow): the worst rally over 1, 3,
+    7 and 30 days. (3) Financing: return on equity = L x carry - (L - 1) x financing rate, by year."""
+    root = Path(a.data).expanduser()
+    c_in, c_out, c_set = _costs(a)
+    dmin = a.dmin_days / 365.25
+    lo_t = pd.Timestamp(a.risk_since)
+    _fmt()
+    rows, worst, fin = [], [], []
+    for v in _venues(a):
+        for b in _bases(a):
+            M = _matrix(root, v, b, a.guard_h, a.max_ann)
+            if M is None:
+                continue
+            g, B = M["grid"], M["B"]
+            pnl, t_in, t_out, k_of, ann_in, gross, how = _carry_core(B, B, M["TAU"], M["LAST"], M["SETOK"], -1e9, -1e9,
+                                                                     0, dmin, c_in, c_out, c_set)
+            maes = []
+            for i, j, k in zip(t_in, t_out, k_of):
+                if g[i] < lo_t:
+                    continue
+                path = B[i + 1:j + 1, k] - B[i, k]
+                if not np.isfinite(path).any():
+                    continue
+                m = int(np.nanargmax(path))
+                maes.append(float(path[m]))
+                worst.append({"venue": v, "sym": b, "contract": f"{M['exps'][k]:%y%m%d}", "entered": f"{g[i]:%Y-%m-%d}",
+                              "basis_at_entry_bp": float(B[i, k]), "worst_widening_bp": float(path[m]),
+                              "on": f"{g[i + 1 + m]:%Y-%m-%d}"})
+            if maes:
+                mx = max(maes) / 1e4
+                rows.append({"venue": v, "sym": b, "contracts": len(maes), "median_bp": float(np.median(maes)),
+                             "p90_bp": float(np.quantile(maes, .9)), "max_bp": max(maes),
+                             "max_lev (mm 1%)": 1 / (mx + 0.01), "max_lev (mm 1% + 2% buffer)": 1 / (mx + 0.03)})
+            yrs = pd.Series(pnl, index=g).groupby(g.year).sum() / 100
+            hrs = pd.Series(1, index=g).groupby(g.year).sum()
+            ok = np.isfinite(B) & (M["TAU"] > 14 / 365.25) & (np.arange(len(g))[:, None] < M["LAST"][None, :])
+            kk = np.argmin(np.where(ok, M["TAU"], np.inf), axis=1)
+            r_ = np.arange(len(g))
+            with np.errstate(invalid="ignore", divide="ignore"):
+                ann = np.where(ok.any(axis=1), B[r_, kk] / 1e4 / M["TAU"][r_, kk] * 100, np.nan)
+            above = pd.Series(ann > a.fin, index=g).where(np.isfinite(ann)).groupby(g.year).mean() * 100
+            for y in yrs.index:
+                c = yrs[y] / _years(int(hrs[y]))
+                fin.append({"venue": v, "sym": b, "year": y, "carry_%": c, f"hours_basis>{a.fin:g}%_%": above.get(y),
+                            **{f"ROE {L}:1": L * c - (L - 1) * a.fin for L in (1, 2, 3, 5)}})
+    print(f"1. same venue / cross-margined at the PB: the short quarterly marks against you when the basis widens "
+          f"before expiry.\n   Worst widening after entry, bp of notional, always in the front quarterly, contracts "
+          f"entered since {lo_t.date()}.\n   max_lev = leverage at which that widening would have eaten the equity down "
+          f"to a 1% maintenance margin (and with 2% more buffer)")
+    print(pd.DataFrame(rows).to_string(index=False) if rows else "   no data")
+    if worst:
+        print("\n   the five worst contracts")
+        print(pd.DataFrame(worst).sort_values("worst_widening_bp", ascending=False).head(5).to_string(index=False))
+    # 2) the futures leg on its own: worst rally of the index
+    prow = []
+    for b in _bases(a):
+        I = _hourly(_load(root / "binance_um" / f"{b}_index.csv.gz"))
+        I = I[I.index >= lo_t]
+        if not len(I):
+            continue
+        I = I.reindex(pd.date_range(I.index.min(), I.index.max(), freq="h")).ffill()
+        r = {"sym": b}
+        for lab, h in (("1d", 24), ("3d", 72), ("7d", 168), ("30d", 720)):
+            fwd = I[::-1].rolling(h, min_periods=1).max()[::-1].shift(-1)     # highest close in the next h hours
+            rise = (fwd / I - 1).dropna()
+            r[f"worst_rally_{lab}_%"] = 100 * float(rise.max())
+            r[f"on_{lab}"] = f"{rise.idxmax():%Y-%m-%d}"
+            r[f"max_lev_{lab}"] = 1 / (float(rise.max()) + 0.01)
+        prow.append(r)
+    print(f"\n2. futures leg margined on its own (USDT at the exchange, spot elsewhere): worst rally of the index since "
+          f"{lo_t.date()}\n   over the next 1/3/7/30 days; max_lev = leverage on that leg that survives it without a "
+          f"top-up (1% maintenance). Shorter top-up cycle = more leverage")
+    print(pd.DataFrame(prow).to_string(index=False) if prow else "   no index data")
+    if fin:
+        F = pd.DataFrame(fin)
+        print(f"\n3. financing at {a.fin:g}%/yr: return on equity = L x carry - (L - 1) x {a.fin:g}%, by calendar year "
+              f"(carry = always in the front quarterly, after fees,\n   on notional); hours_basis = share of hours the "
+              f"front quarterly paid more than the financing rate")
+        print(F.to_string(index=False))
+    return 0
+
+
 # ── selftest ───────────────────────────────────────────────────────────────────
 def cmd_selftest(a) -> int:
     import tempfile
@@ -1139,7 +1225,9 @@ def cmd_selftest(a) -> int:
                    f"(entered at 20-25 bp, held to settlement)",
                    len(T) >= len(exps) - 1 and (T.gross > 15).all() and T.settled.all()))
     # 7) the reports run
-    for name, fn in (("coverage", cmd_coverage), ("basis", cmd_basis), ("carry", cmd_carry), ("datedx", cmd_datedx)):
+    a2.risk_since, a2.fin = "2021-01-01", 7.0
+    for name, fn in (("coverage", cmd_coverage), ("basis", cmd_basis), ("carry", cmd_carry), ("datedx", cmd_datedx),
+                     ("risk", cmd_risk)):
         try:
             rc = fn(a2)
         except Exception as err:                               # noqa: BLE001
@@ -1157,7 +1245,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("download", "coverage", "basis", "carry", "datedx", "selftest"):
+    for name in ("download", "coverage", "basis", "carry", "datedx", "risk", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/dated")
         p.add_argument("--since", default="2021-01-01")
@@ -1177,11 +1265,13 @@ def main() -> int:
         p.add_argument("--x-exits", default="0,2,5", help="datedx: exit thresholds, bp")
         p.add_argument("--split", default="", help="date that splits choice and test (default: middle)")
         p.add_argument("--guard-h", type=int, default=6, help="hours before each expiry that are not traded or marked")
+        p.add_argument("--risk-since", default="2021-01-01", help="risk: contracts and moves from this date")
+        p.add_argument("--fin", type=float, default=7.0, help="risk: financing rate on borrowed capital, %%/yr")
         p.add_argument("--max-ann", type=float, default=100.0, help="drop prints with |annualised basis| above this "
                                                                     "(%%/yr, > 7 days left) as bad data; 0 = keep all")
     a = ap.parse_args()
     return {"download": cmd_download, "coverage": cmd_coverage, "basis": cmd_basis, "carry": cmd_carry,
-            "datedx": cmd_datedx, "selftest": cmd_selftest}[a.cmd](a)
+            "datedx": cmd_datedx, "risk": cmd_risk, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
