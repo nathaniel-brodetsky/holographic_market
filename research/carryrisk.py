@@ -257,12 +257,15 @@ def cmd_book(a) -> int:
 
 # ── margin: venue-account replay ──────────────────────────────────────────────────────────────────────────────────
 @njit(cache=True)
-def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band, split):
+def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band, split,
+            cross):
     """Hour-by-hour replay of the static book on two cross-margin accounts (lagger G: shorts, leader L: longs).
     Every R hours equity is moved so the lagger holds `split` of it and the leader the rest (no trading); a transfer leaves at once and arrives D hours
     later. Positions are reset to lev x equity/2 per venue, equal notional per trading pair, every RZ hours, or sooner
     when either venue's notional has drifted above lev x (1 + band) x equity/2. trig > 0: when an account's
     equity falls below trig x maintenance, the other venue sends half the difference at once (arrives after D).
+    cross = 1: both legs sit in one margin account (a prime broker or a unified account margining both venues): no
+    transfers, and the book is liquidated only when the pooled equity falls below maintenance on both legs.
     A liquidated account loses its positions and fee x notional (its equity cannot go below zero); the other venue's
     legs are closed naked_h hours later (0 = at the same close, 1 = at the next one). Then equity is evened out and the
     book reopens once the transfer has arrived and reentry_h hours have passed."""
@@ -371,14 +374,37 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 NL += abs(uL[i]) * lastL[i]
         liqG = False
         liqL = False
-        if NG > 0.0:
+        if cross == 1 and NG + NL > 0.0:                     # one pooled account
+            NN = NG + NL
+            r = (EG + EL - wick * NN) / NN
+            if r < rG_min:
+                rG_min = r
+                rL_min = r
+                tG_min = t
+                tL_min = t
+            if EG + EL - wick * NN < mmr * NN:
+                ev_t[nev] = t
+                ev_v[nev] = 2
+                nev += 1
+                EG -= fee * NG
+                EL -= fee * NL
+                if EG + EL < 0.0:
+                    EG = 0.0
+                    EL = 0.0
+                for i in range(n):
+                    uG[i] = 0.0
+                    uL[i] = 0.0
+                flat_t = t
+            NG = 0.0 if flat_t == t else NG
+            NL = 0.0 if flat_t == t else NL
+        if cross == 0 and NG > 0.0:
             r = (EG - wick * NG) / NG
             if r < rG_min:
                 rG_min = r
                 tG_min = t
             if EG - wick * NG < mmr * NG:
                 liqG = True
-        if NL > 0.0:
+        if cross == 0 and NL > 0.0:
             r = (EL - wick * NL) / NL
             if r < rL_min:
                 rL_min = r
@@ -438,7 +464,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 qGt[nG_] = t + D
                 qGa[nG_] = y
                 nG_ += 1
-        if trig > 0.0 and not (liqG or liqL):                 # emergency top-up
+        if trig > 0.0 and cross == 0 and not (liqG or liqL):  # emergency top-up
             if NG > 0.0 and EG + pG < trig * mmr * NG:
                 amt = min((EG + EL + pG + pL) * split - EG - pG, EL - trig * mmr * NL)
                 if amt > 0.0:
@@ -456,7 +482,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                     qLa[nL_] = amt
                     nL_ += 1
         tot = EG + EL + pG + pL
-        even = t >= t0 and (t - t0) % R == 0
+        even = t >= t0 and (t - t0) % R == 0 and cross == 0
         resize = t >= t0 and (t - t0) % RZ == 0
         if flat_t >= 0:                                       # flat after a liquidation: wait for the money to land
             resize = t - flat_t >= reentry_h and hG == nG_ and hL == nL_
@@ -495,7 +521,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                         paid += c
                         uL[i] = tgtL
                 flat_t = -1
-                even = True
+                even = cross == 0
         if even and naked == 0 and not dead:
             half = (EG + EL + pG + pL) * split
             x = EG + pG - half
@@ -519,21 +545,23 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
 
 def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost: float, trig: float, wick: float,
                reentry_h: int = 24, naked_h: int = 1, resize_h: int = 720, band: float = 0.25,
-               split: float = 0.5) -> dict:
+               split: float = 0.5, cross: bool = False) -> dict:
     act = B["act"]
     t0 = int(np.argmax(act.any(axis=1)))
     eq, rgm, rlm, et, ev, paid, tgm, tlm = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R),
                                                    int(D), mmr, fee, cost, trig, wick, t0, int(reentry_h),
-                                                   int(naked_h), int(resize_h), float(band), float(split))
+                                                   int(naked_h), int(resize_h), float(band), float(split),
+                                                   int(bool(cross)))
     e = pd.Series(eq[t0:], index=B["grid"][t0:])
     yrs = len(e) / 8760
     dd = e / e.cummax() - 1
     g_end = e.iloc[-1] / e.iloc[0] if e.iloc[0] > 0 else np.nan
     return {"liq_" + B["lagger"]: int((ev == 0).sum()), "liq_" + B["leader"]: int((ev == 1).sum()),
+            "liq_pooled": int((ev == 2).sum()),
             "liq/yr": len(ev) / yrs, "min_margin_" + B["lagger"] + "%": 100 * rgm if rgm < 1e8 else np.nan,
             "min_margin_" + B["leader"] + "%": 100 * rlm if rlm < 1e8 else np.nan,
             "cap%/yr": 100 * (g_end ** (1 / yrs) - 1) if g_end > 0 else -100.0, "maxDD_cap%": 100 * dd.min(),
-            "costs_cap%/yr": 100 * paid / yrs, "_events": [(B["grid"][t], "GL"[v]) for t, v in zip(et, ev)],
+            "costs_cap%/yr": 100 * paid / yrs, "_events": [(B["grid"][t], "GLP"[v]) for t, v in zip(et, ev)],
             "_eq": e, "_thin": (B["grid"][tgm], B["grid"][tlm])}
 
 
@@ -553,7 +581,8 @@ def cmd_margin(a) -> int:
           f"often equity is evened out between venues; delay_h = transfer time;\n   trigger = emergency top-up when "
           f"an account falls below trigger x maintenance (0 = off). min_margin = lowest equity / notional seen.\n   split = "
           f"share of equity kept on {B['lagger']}: its own leverage is lev x 0.5 / split, and it is what a {B['lagger']} "
-          f"default takes.")
+          f"default takes." + ("\n   CROSS: both legs in one margin account (prime broker / unified account): "
+                               "rebalance, delay, trigger and split do not apply." if a.cross else ""))
     rows, keep = [], {}
     for sp in splits:
         for L in levs:
@@ -561,7 +590,7 @@ def cmd_margin(a) -> int:
                 for D in Ds:
                     for tr in trigs:
                         r = run_margin(B, L, R, D, mmr, fee, cost, tr, wick, a.reentry_h, a.naked_h, a.resize_h,
-                                       a.band, sp)
+                                       a.band, sp, a.cross)
                         keep[(sp, L, R, D, tr)] = r
                         rows.append({"split": sp, "lev": L, "rebalance_h": R, "delay_h": D, "trigger": tr,
                                      **{k: v for k, v in r.items() if not k.startswith("_")}})
@@ -593,7 +622,7 @@ def cmd_margin(a) -> int:
               f"{focus[4]:g}: thinnest margin on {B['lagger']} at {k['_thin'][0]:%Y-%m-%d %H:%M}, on {B['leader']} at "
               f"{k['_thin'][1]:%Y-%m-%d %H:%M}; liquidations {len(ev)}")
         for t, v in ev[:25]:
-            print(f"   {t:%Y-%m-%d %H:%M}  {(B['lagger'] if v == 'G' else B['leader'])}")
+            print(f"   {t:%Y-%m-%d %H:%M}  {(B['lagger'] if v == 'G' else B['leader'] if v == 'L' else 'pooled')}")
     return 0
 
 
@@ -759,11 +788,12 @@ def cmd_stress(a) -> int:
 
 # ── exits ──────────────────────────────────────────────────────────────────────────────────────────────────────
 @njit(cache=True)
-def _exit_rule(fund, gap, act, zdev, stop, dlv, tstop, cool, maxcool, cost):
+def _exit_rule(fund, gap, act, zdev, stop, dlv, tstop, cool, maxcool, cost, trail):
     """One pair. Full position = 1 unit of notional per leg. stop: close when P&L since entry <= -stop (0 = off);
     dlv: halve at -stop/2, back to full when P&L since entry is >= 0 again; tstop: close after that many hours under
     water (0 = off). After an exit wait `cool` hours, then re-enter when the price gap is no longer stretched against
-    the position (zdev <= 0) or after `maxcool` hours. cost per side per leg; a pair round trip pays 4 x cost."""
+    the position (zdev <= 0) or after `maxcool` hours. cost per side per leg; a pair round trip pays 4 x cost.
+    trail: the stop is measured from the best P&L since entry instead of from entry."""
     T = fund.shape[0]
     pnl = np.zeros(T)
     st_t = np.zeros(T, np.int64)
@@ -771,6 +801,7 @@ def _exit_rule(fund, gap, act, zdev, stop, dlv, tstop, cool, maxcool, cost):
     ns = 0
     size = 0.0
     cum = 0.0
+    peak = 0.0
     under = 0
     out_t = -1
     for t in range(T):
@@ -783,7 +814,9 @@ def _exit_rule(fund, gap, act, zdev, stop, dlv, tstop, cool, maxcool, cost):
             x = size * (fund[t] + gap[t])
             pnl[t] += x
             cum += x
-            if stop > 0.0 and cum <= -stop:
+            if cum > peak:
+                peak = cum
+            if stop > 0.0 and ((not trail and cum <= -stop) or (trail and cum - peak <= -stop)):
                 pnl[t] -= 2 * cost * size
                 st_t[ns] = t
                 st_c[ns] = cum
@@ -791,7 +824,7 @@ def _exit_rule(fund, gap, act, zdev, stop, dlv, tstop, cool, maxcool, cost):
                 size = 0.0
                 out_t = t
                 continue
-            if dlv and stop > 0.0:
+            if dlv and stop > 0.0 and not trail:
                 if size == 1.0 and cum <= -stop / 2:
                     pnl[t] -= 2 * cost * 0.5
                     cum -= 2 * cost * 0.5
@@ -815,6 +848,7 @@ def _exit_rule(fund, gap, act, zdev, stop, dlv, tstop, cool, maxcool, cost):
                 size = 1.0
                 pnl[t] -= 2 * cost
                 cum = -2 * cost
+                peak = cum
                 under = 0
     return pnl, st_t[:ns], st_c[:ns]
 
@@ -834,7 +868,7 @@ def run_exits(B: dict, R: dict, rule: dict, cost: float, regret_h: int) -> dict:
     full = R["net"]
     for i in range(n):
         p, st, sc = _exit_rule(R["fund"][:, i], R["gap"][:, i], a2[:, i], _zdev(B, i), rule["stop"], rule["dlv"],
-                               rule["tstop"], rule["cool"], rule["maxcool"], cost)
+                               rule["tstop"], rule["cool"], rule["maxcool"], cost, rule.get("trail", False))
         pnl[:, i] = p
         for t, c in zip(st, sc):
             stops.append(c)
@@ -861,6 +895,8 @@ def cmd_exits(a) -> int:
     for x in (float(v) for v in a.stops.split(",")):
         rules.append((f"hard stop at -{x:g}% of notional", {"stop": x / 100, "dlv": False, "tstop": 0}))
         rules.append((f"de-lever at -{x / 2:g}%, close at -{x:g}%", {"stop": x / 100, "dlv": True, "tstop": 0}))
+    for x in (float(v) for v in a.trails.split(",") if v):
+        rules.append((f"breaker: -{x:g}% from the pair's peak", {"stop": x / 100, "dlv": False, "tstop": 0, "trail": True}))
     for dd in (int(v) for v in a.time_stops.split(",")):
         rules.append((f"time stop: {dd} d under water", {"stop": 0.0, "dlv": False, "tstop": dd * H}))
     split = pd.Timestamp(a.split) if a.split else B["grid"][0] + (B["grid"][-1] - B["grid"][0]) / 2
@@ -972,6 +1008,10 @@ def cmd_selftest(a) -> int:
     r5 = run_margin(B2, 5, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0)
     r2 = run_margin(B2, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0)
     r0 = run_margin(B2, 5, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, naked_h=0)
+    rc = run_margin(B2, 5, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True)
+    rc8 = run_margin(B2, 8, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True)
+    oks.append((f"same spike on both venues, one pooled account: liquidations at 5x {rc['liq_pooled']}, at 8x "
+                f"{rc8['liq_pooled']} (expect 0, 0: the legs offset)", rc["liq_pooled"] == 0 and rc8["liq_pooled"] == 0))
     oks.append((f"25% one-hour spike: liquidations at 5x {r5['liq_lag']}, at 2x {r2['liq_lag']} (expect 1, 0)",
                 r5["liq_lag"] == 1 and r2["liq_lag"] == 0 and r5["liq_lead"] == 0))
     e5, e2, e0 = (100 * (r["_eq"].iloc[-1] / r["_eq"].iloc[0] - 1) for r in (r5, r2, r0))
@@ -1016,6 +1056,22 @@ def cmd_selftest(a) -> int:
     oks.append((f"   with a 7-day wait it re-enters before the gap closes and wins it back: {100 * re7['_daily'].sum():+.2f}%",
                 abs(100 * re7["_daily"].sum() - hold_tot) < 0.05))
 
+    # 4b) a pair that has earned 5% in funding, then loses 3% on its gap: a 2% stop from entry stays silent, a 2%
+    #     breaker from the pair's peak fires
+    root5 = Path(tempfile.mkdtemp(prefix="carryrisk_"))
+    pg5 = np.where(t >= 2000, 103.0, 100.0)
+    _write_synth(root5, "AAA", "lag", grid, pg5, 2e-3)
+    _write_synth(root5, "AAA", "lead", grid, flat, 0.0)
+    ns.data = str(root5)
+    B5 = load_book(ns)
+    R5 = pair_returns(B5)
+    fe = run_exits(B5, R5, dict(rule, stop=0.02), 0.0, 24 * 14)
+    fp = run_exits(B5, R5, dict(rule, stop=0.02, trail=True), 0.0, 24 * 14)
+    n_fe = round(fe["stops/pair-yr"] * R5["a2"][:, 0].sum() / 8760)
+    n_fp = round(fp["stops/pair-yr"] * R5["a2"][:, 0].sum() / 8760)
+    oks.append((f"after +5% of funding, a 3% gap loss: stops from entry {n_fe}, breaker from peak {n_fp} (expect 0, 1)",
+                n_fe == 0 and n_fp == 1))
+
     # 5) ADL: a -10% hour followed by another -5% hour -> the naked long loses 5% over the next hour
     P = np.full(200, 100.0)
     P[100:] = 90.0
@@ -1055,6 +1111,7 @@ def main() -> int:
         p.add_argument("--rebalance-h", default="8,24,168", help="margin: hours between evening out the venues' "
                                                                   "equity (a transfer, no trading)")
         p.add_argument("--resize-h", type=int, default=720, help="margin: hours between resetting positions to target")
+        p.add_argument("--cross", action="store_true", help="margin: both legs in one pooled margin account")
         p.add_argument("--split-lagger", default="0.5", help="margin: share(s) of equity kept on the lagger, e.g. 0.5,0.33")
         p.add_argument("--band", type=float, default=0.25, help="margin: resize sooner when notional drifts this far "
                                                                 "above target")
@@ -1071,6 +1128,8 @@ def main() -> int:
         p.add_argument("--cascade-q", type=float, default=0.999, help="stress: a cascade hour is above this quantile")
         p.add_argument("--stops", default="1,2,4", help="exits: stop levels, %% of notional")
         p.add_argument("--time-stops", default="30,60", help="exits: days under water")
+        p.add_argument("--trails", default="4,6,8,10", help="exits: breaker on drawdown from the pair's own peak, %% of "
+                                                           "notional ('' = off)")
         p.add_argument("--cool-d", type=int, default=7)
         p.add_argument("--max-cool-d", type=int, default=30)
         p.add_argument("--regret-d", type=int, default=14)
