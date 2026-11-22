@@ -257,9 +257,9 @@ def cmd_book(a) -> int:
 
 # ── margin: venue-account replay ──────────────────────────────────────────────────────────────────────────────────
 @njit(cache=True)
-def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band):
+def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band, split):
     """Hour-by-hour replay of the static book on two cross-margin accounts (lagger G: shorts, leader L: longs).
-    Every R hours equity is moved so each venue holds half (no trading); a transfer leaves at once and arrives D hours
+    Every R hours equity is moved so the lagger holds `split` of it and the leader the rest (no trading); a transfer leaves at once and arrives D hours
     later. Positions are reset to lev x equity/2 per venue, equal notional per trading pair, every RZ hours, or sooner
     when either venue's notional has drifted above lev x (1 + band) x equity/2. trig > 0: when an account's
     equity falls below trig x maintenance, the other venue sends half the difference at once (arrives after D).
@@ -286,6 +286,8 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
     eq = np.zeros(T)
     rG_min = 1e9
     rL_min = 1e9
+    tG_min = 0
+    tL_min = 0
     ev_t = np.zeros(T, np.int64)
     ev_v = np.zeros(T, np.int64)
     nev = 0
@@ -335,7 +337,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                     paid += c
                     uG[i] = 0.0
             naked = 0
-            half = (EG + EL + pG + pL) / 2.0                  # move money to the liquidated venue at once
+            half = (EG + EL + pG + pL) * split                # move money to the liquidated venue at once
             x = EG + pG - half
             if x > 1e-12:
                 y = min(x, EG)
@@ -373,12 +375,14 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
             r = (EG - wick * NG) / NG
             if r < rG_min:
                 rG_min = r
+                tG_min = t
             if EG - wick * NG < mmr * NG:
                 liqG = True
         if NL > 0.0:
             r = (EL - wick * NL) / NL
             if r < rL_min:
                 rL_min = r
+                tL_min = t
             if EL - wick * NL < mmr * NL:
                 liqL = True
         if liqG:
@@ -418,7 +422,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                     paid += c
                     uG[i] = 0.0
             naked = 0
-            half = (EG + EL + pG + pL) / 2.0
+            half = (EG + EL + pG + pL) * split
             x = EG + pG - half
             if x > 1e-12:
                 y = min(x, EG)
@@ -436,7 +440,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 nG_ += 1
         if trig > 0.0 and not (liqG or liqL):                 # emergency top-up
             if NG > 0.0 and EG + pG < trig * mmr * NG:
-                amt = min((EL - EG - pG) / 2.0, EL - trig * mmr * NL)
+                amt = min((EG + EL + pG + pL) * split - EG - pG, EL - trig * mmr * NL)
                 if amt > 0.0:
                     EL -= amt
                     pG += amt
@@ -444,7 +448,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                     qGa[nG_] = amt
                     nG_ += 1
             if NL > 0.0 and EL + pL < trig * mmr * NL:
-                amt = min((EG - EL - pL) / 2.0, EG - trig * mmr * NG)
+                amt = min((EG + EL + pG + pL) * (1.0 - split) - EL - pL, EG - trig * mmr * NG)
                 if amt > 0.0:
                     EG -= amt
                     pL += amt
@@ -493,7 +497,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 flat_t = -1
                 even = True
         if even and naked == 0 and not dead:
-            half = (EG + EL + pG + pL) / 2.0
+            half = (EG + EL + pG + pL) * split
             x = EG + pG - half
             if x > 1e-12:
                 y = min(x, EG)
@@ -510,16 +514,17 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 qGa[nG_] = y
                 nG_ += 1
         eq[t] = EG + EL + pG + pL
-    return eq, rG_min, rL_min, ev_t[:nev], ev_v[:nev], paid
+    return eq, rG_min, rL_min, ev_t[:nev], ev_v[:nev], paid, tG_min, tL_min
 
 
 def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost: float, trig: float, wick: float,
-               reentry_h: int = 24, naked_h: int = 1, resize_h: int = 720, band: float = 0.25) -> dict:
+               reentry_h: int = 24, naked_h: int = 1, resize_h: int = 720, band: float = 0.25,
+               split: float = 0.5) -> dict:
     act = B["act"]
     t0 = int(np.argmax(act.any(axis=1)))
-    eq, rgm, rlm, et, ev, paid = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R), int(D),
-                                         mmr, fee, cost, trig, wick, t0, int(reentry_h), int(naked_h), int(resize_h),
-                                         float(band))
+    eq, rgm, rlm, et, ev, paid, tgm, tlm = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R),
+                                                   int(D), mmr, fee, cost, trig, wick, t0, int(reentry_h),
+                                                   int(naked_h), int(resize_h), float(band), float(split))
     e = pd.Series(eq[t0:], index=B["grid"][t0:])
     yrs = len(e) / 8760
     dd = e / e.cummax() - 1
@@ -529,7 +534,7 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
             "min_margin_" + B["leader"] + "%": 100 * rlm if rlm < 1e8 else np.nan,
             "cap%/yr": 100 * (g_end ** (1 / yrs) - 1) if g_end > 0 else -100.0, "maxDD_cap%": 100 * dd.min(),
             "costs_cap%/yr": 100 * paid / yrs, "_events": [(B["grid"][t], "GL"[v]) for t, v in zip(et, ev)],
-            "_eq": e}
+            "_eq": e, "_thin": (B["grid"][tgm], B["grid"][tlm])}
 
 
 def cmd_margin(a) -> int:
@@ -539,44 +544,54 @@ def cmd_margin(a) -> int:
     Rs = [int(x) for x in a.rebalance_h.split(",")]
     Ds = [int(x) for x in a.delay_h.split(",")]
     trigs = [float(x) for x in a.trigger.split(",")]
+    splits = [float(x) for x in a.split_lagger.split(",")]
     mmr, fee, cost, wick = a.mmr_pct / 100, a.liq_fee_pct / 100, a.cost_bp / 1e4, a.wick_pct / 100
     print(f"MARGIN  {len(B['names'])} pairs, {B['grid'][0]:%Y-%m-%d} .. {B['grid'][-1]:%Y-%m-%d}; maintenance "
           f"{a.mmr_pct:g}% of notional, liquidation fee {a.liq_fee_pct:g}%, trading cost {a.cost_bp:g} bp per side, "
           f"wick {a.wick_pct:g}%, unhedged leg closed after {a.naked_h} h;\n   positions reset every {a.resize_h} h or when notional drifts "
           f"{100 * a.band:g}% above target.\n   lev = notional / equity on each venue right after a rebalance; rebalance_h = how "
           f"often equity is evened out between venues; delay_h = transfer time;\n   trigger = emergency top-up when "
-          f"an account falls below trigger x maintenance (0 = off). min_margin = lowest equity / notional seen.")
+          f"an account falls below trigger x maintenance (0 = off). min_margin = lowest equity / notional seen.\n   split = "
+          f"share of equity kept on {B['lagger']}: its own leverage is lev x 0.5 / split, and it is what a {B['lagger']} "
+          f"default takes.")
     rows, keep = [], {}
-    for L in levs:
-        for R in Rs:
-            for D in Ds:
-                for tr in trigs:
-                    r = run_margin(B, L, R, D, mmr, fee, cost, tr, wick, a.reentry_h, a.naked_h, a.resize_h,
-                                   a.band)
-                    keep[(L, R, D, tr)] = r
-                    rows.append({"lev": L, "rebalance_h": R, "delay_h": D, "trigger": tr,
-                                 **{k: v for k, v in r.items() if not k.startswith("_")}})
+    for sp in splits:
+        for L in levs:
+            for R in Rs:
+                for D in Ds:
+                    for tr in trigs:
+                        r = run_margin(B, L, R, D, mmr, fee, cost, tr, wick, a.reentry_h, a.naked_h, a.resize_h,
+                                       a.band, sp)
+                        keep[(sp, L, R, D, tr)] = r
+                        rows.append({"split": sp, "lev": L, "rebalance_h": R, "delay_h": D, "trigger": tr,
+                                     **{k: v for k, v in r.items() if not k.startswith("_")}})
     M = pd.DataFrame(rows)
     print(M.to_string(index=False))
-    _save(a, "margin_grid", M.set_index(["lev", "rebalance_h", "delay_h", "trigger"]))
+    _save(a, "margin_grid", M.set_index(["split", "lev", "rebalance_h", "delay_h", "trigger"]))
     # the safest setting per leverage
     mg, ml = f"min_margin_{B['lagger']}%", f"min_margin_{B['leader']}%"
     print(f"\n2. per leverage: the least demanding setting with no liquidation in the whole history and a thinnest "
           f"margin of at least 2 x maintenance ({2 * a.mmr_pct:g}% of notional)")
-    for L in levs:
-        s = M[(M.lev == L) & (M["liq/yr"] == 0) & (M[[mg, ml]].min(axis=1) >= 2 * a.mmr_pct)]
-        if len(s):
-            best = s.sort_values(["rebalance_h", "delay_h", "trigger"], ascending=[False, False, True]).iloc[0]
-            print(f"   {L:g}x: even out every {int(best.rebalance_h)} h, transfers arriving in {int(best.delay_h)} h, "
-                  f"trigger {best.trigger:g}: {best['cap%/yr']:.1f}%/yr on capital, max DD {best['maxDD_cap%']:.1f}%, "
-                  f"thinnest margin {min(best[mg], best[ml]):.1f}% of notional")
-        else:
-            print(f"   {L:g}x: no tested setting passes")
-    focus = (a.focus_lev, a.focus_rebalance_h, a.focus_delay_h, a.focus_trigger)
-    if focus in keep:
-        ev = keep[focus]["_events"]
-        print(f"\n3. liquidations at {focus[0]:g}x, rebalance {focus[1]} h, delay {focus[2]} h, trigger {focus[3]:g}: "
-              f"{len(ev)}")
+    for sp in splits:
+        for L in levs:
+            s = M[(M.split == sp) & (M.lev == L) & (M["liq/yr"] == 0) & (M[[mg, ml]].min(axis=1) >= 2 * a.mmr_pct)]
+            tag = f"split {sp:g}, {L:g}x"
+            if len(s):
+                best = s.sort_values(["rebalance_h", "delay_h", "trigger"], ascending=[False, False, True]).iloc[0]
+                print(f"   {tag}: even out every {int(best.rebalance_h)} h, transfers arriving in {int(best.delay_h)} h, "
+                      f"trigger {best.trigger:g}: {best['cap%/yr']:.1f}%/yr on capital, max DD "
+                      f"{best['maxDD_cap%']:.1f}%, thinnest margin {min(best[mg], best[ml]):.1f}% of notional")
+            else:
+                print(f"   {tag}: no tested setting passes")
+    for sp in splits:
+        focus = (sp, a.focus_lev, a.focus_rebalance_h, a.focus_delay_h, a.focus_trigger)
+        if focus not in keep:
+            continue
+        k = keep[focus]
+        ev = k["_events"]
+        print(f"\n3. split {sp:g}, {focus[1]:g}x, even out every {focus[2]} h, delay {focus[3]} h, trigger "
+              f"{focus[4]:g}: thinnest margin on {B['lagger']} at {k['_thin'][0]:%Y-%m-%d %H:%M}, on {B['leader']} at "
+              f"{k['_thin'][1]:%Y-%m-%d %H:%M}; liquidations {len(ev)}")
         for t, v in ev[:25]:
             print(f"   {t:%Y-%m-%d %H:%M}  {(B['lagger'] if v == 'G' else B['leader'])}")
     return 0
@@ -698,9 +713,13 @@ def cmd_stress(a) -> int:
     worst_pair = []
     for i in range(len(B["names"])):
         c = np.cumsum(R["gap"][:, i])
-        worst_pair.append((c - np.maximum.accumulate(c)).min())
+        dd_ = c - np.maximum.accumulate(c)
+        k = int(np.argmin(dd_))
+        k0 = int(np.argmax(c[:k + 1])) if k > 0 else 0
+        worst_pair.append((dd_[k], B["names"][i], g[k0], g[k]))
+    wp = min(worst_pair)
     add("price gap blows out", "worst drawdown of the book's price-gap P&L", [cap(gdd, L) for L in levs],
-        f"worst single pair {100 * min(worst_pair):.2f}% of its notional")
+        f"worst single pair {wp[1]} {100 * wp[0]:.2f}% of its notional, {wp[2]:%Y-%m-%d} .. {wp[3]:%Y-%m-%d}")
     # S7 stablecoin
     for dp in (2, 5, 10):
         add(f"USDT depegs {dp}%", "both legs margined in USDT: collateral loses value in USD",
@@ -708,17 +727,23 @@ def cmd_stress(a) -> int:
     add("   legs margined in different stablecoins, 5% depeg", "acts on the hedge: a 5% price-gap shock",
         [-cap(0.05, L) for L in levs], "")
     # S8 single-venue spike: the hedge does not move with it, so the venue's whole collateral is at stake
-    jumps = []
+    jumps, top = [], (0.0, "", g[0])
     for i in range(len(B["names"])):
         with np.errstate(invalid="ignore", divide="ignore"):
             sg = np.log(B["PG"][:, i] / B["PL"][:, i])
         dj = np.abs(np.diff(sg))
-        jumps.append(dj[np.isfinite(dj)])
+        ok_ = np.isfinite(dj)
+        jumps.append(dj[ok_])
+        if ok_.any():
+            k = int(np.argmax(np.where(ok_, dj, -1.0)))
+            if dj[k] > top[0]:
+                top = (float(dj[k]), B["names"][i], g[k + 1])
     jumps = np.concatenate(jumps) if jumps else np.array([0.0])
     add(f"spike on {B['lagger']} only", "a print there beyond 1/L - maintenance liquidates the shorts; the longs "
         "do not move, so that venue's collateral is lost", [-50.0 for _ in levs],
         "spike needed: " + ", ".join(f"{L:g}x {100 * (1 / L - mmr):.1f}%" for L in levs) +
         f"; largest 1-hour move of the price gap in history {100 * (np.exp(jumps.max()) - 1):.1f}% "
+        f"({top[1]}, {top[2]:%Y-%m-%d %H:%M}) "
         f"(99.99th pct {100 * (np.exp(np.quantile(jumps, 0.9999)) - 1):.2f}%), hourly closes only")
     S = pd.DataFrame(rows)
     print(f"STRESS  {len(B['names'])} pairs, {g[0]:%Y-%m-%d} .. {g[-1]:%Y-%m-%d} ({yrs:.1f} y). Loss in % of capital "
@@ -1030,6 +1055,7 @@ def main() -> int:
         p.add_argument("--rebalance-h", default="8,24,168", help="margin: hours between evening out the venues' "
                                                                   "equity (a transfer, no trading)")
         p.add_argument("--resize-h", type=int, default=720, help="margin: hours between resetting positions to target")
+        p.add_argument("--split-lagger", default="0.5", help="margin: share(s) of equity kept on the lagger, e.g. 0.5,0.33")
         p.add_argument("--band", type=float, default=0.25, help="margin: resize sooner when notional drifts this far "
                                                                 "above target")
         p.add_argument("--delay-h", default="2,12", help="margin: hours a transfer takes to arrive")
