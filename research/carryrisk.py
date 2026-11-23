@@ -15,7 +15,10 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
   capacity  the book in dollars: each pair's own rate times the position it can hold (a share of the lagger's daily
             traded value, or of its open interest once `universe` has run); capital needed at 3x and 10x pooled
   universe  (network) every USDT perp listed on both HTX and Binance right now: 24 h turnover, open interest, HTX book
-            depth, current rates, which are missing from your data (with the download line), Binance USDC perps
+            depth, current rates, which are missing from your data (with the download line); and every Binance USDC
+            perp with a USDT twin (open interest, rates)
+  fetch     (network) Binance USDT and USDC perps: hourly closes and funding into <data>/binance and
+            <data>/binanceusdc, so `--lagger binanceusdc --leader binance` runs the same lab on one venue
   selftest  synthetic data with known answers
 
   python research/carryrisk.py selftest
@@ -28,6 +31,8 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
   python research/carryrisk.py size --horizons-h 8,24,72
   python research/carryrisk.py universe                     # needs the exchanges' public APIs; writes universe.csv
   python research/carryrisk.py capacity --hold-days 0.1,0.25,0.5,1 --oi-share 0.05,0.1,0.2
+  python research/carryrisk.py fetch --symbols TIA,ENA      # default: every Binance USDC perp with a USDT twin
+  python research/carryrisk.py book --lagger binanceusdc --leader binance
   every command: --lagger htx --leader binance --symbols BTC,ETH,... --since 2024-01-01 --mmr-pct 1 --out ''
 
 Units: P&L is in % of notional per leg unless a column says "cap" (% of capital). Capital at leverage L per leg is
@@ -996,10 +1001,14 @@ def capacity_curve(rate_pct: pd.Series, size_musd: pd.Series) -> dict:
             "top3 share%": 100 * float(usd.nlargest(3).sum()) / tu if tu > 0 else np.nan, "_usd": usd, "_n": n}
 
 
-def _universe_path(a) -> Path | None:
-    if a.universe == "none":
+UNIVERSE_FILES = {"htx": ("universe.csv", "htx"), "binanceusdc": ("universe_usdc.csv", "usdc")}   # lagger -> file, prefix
+
+
+def _universe_path(a, lag: str) -> Path | None:
+    if a.universe == "none" or lag not in UNIVERSE_FILES:
         return None
-    p = Path(a.universe).expanduser() if a.universe else (Path(a.out).expanduser() / "universe.csv" if a.out else None)
+    name = UNIVERSE_FILES[lag][0]
+    p = Path(a.universe).expanduser() if a.universe else (Path(a.out).expanduser() / name if a.out else None)
     return p if p is not None and p.exists() else None
 
 
@@ -1025,21 +1034,25 @@ def cmd_capacity(a) -> int:
     rate_col = "net%/yr" if a.rate == "whole" else "last365d%/yr"
     V = P[f"{lag} $M/day"]
     sizes = {f"{k:g} day of {lag} volume": (f"{k:g}d vol", k * V) for k in (float(x) for x in a.hold_days.split(","))}
-    up = _universe_path(a) if lag == "htx" and lead == "binance" else None
+    up = _universe_path(a, lag) if lead == "binance" else None
     if up is not None:
+        pre = UNIVERSE_FILES[lag][1]
         U = pd.read_csv(up).drop_duplicates("base").set_index("base")
-        P[f"{lag} OI $M"] = U["htx_oi_musd"].reindex(P.index)
-        P[f"{lag} 24h $M (snapshot)"] = U["htx_turnover_musd"].reindex(P.index)
-        for c in [c for c in U.columns if c.startswith("htx_bid") and c.endswith("_kusd")][-1:]:
-            P[f"{lag} {c[4:]}"] = U[c].reindex(P.index)
+        P[f"{lag} OI $M"] = U[f"{pre}_oi_musd"].reindex(P.index)
+        P[f"{lag} 24h $M (snapshot)"] = U[f"{pre}_turnover_musd"].reindex(P.index)
+        for c in [c for c in U.columns if c.startswith(f"{pre}_bid") and c.endswith("_kusd")][-1:]:
+            P[f"{lag} {c[len(pre) + 1:]}"] = U[c].reindex(P.index)
         for f in (float(x) for x in a.oi_share.split(",")):
             sizes[f"{f:.0%} of {lag} open interest"] = (f"{f:.0%} OI", f * P[f"{lag} OI $M"])
+        sizes["the smaller of 10% of OI and 0.25 day of volume"] = (
+            "min", pd.concat([0.1 * P[f"{lag} OI $M"], 0.25 * V], axis=1).min(axis=1, skipna=False))
     print(f"CAPACITY  {len(P)} pairs {lag}/{lead}, {g[0]:%Y-%m-%d} .. {g[-1]:%Y-%m-%d}. The rate is each pair's own "
           f"static net % a year on notional ({'whole history' if a.rate == 'whole' else 'last 365 days'}); a pair with "
           f"a rate <= 0 is not held (chosen with hindsight).\n   Traded value = median day of the last {a.vol_days} (candle volume x close). "
           f"Dollars are before trading costs and market impact; the {lead} leg is never the limit (see the volumes).")
-    if up is None and lag == "htx":
-        print("   no universe.csv: run `universe` first to add open interest and book depth")
+    if up is None and lag in UNIVERSE_FILES:
+        print(f"   no {UNIVERSE_FILES[lag][0]}: run `universe` first to add open interest"
+              f"{' and book depth' if lag == 'htx' else ''}")
     rows, per = [], {}
     for lab, (short, s) in sizes.items():
         c = capacity_curve(P[rate_col], s)
@@ -1277,19 +1290,129 @@ def cmd_universe(a) -> int:
     print("\n4. the same symbols already in your data (for comparison)")
     print(U[U.in_data].sort_values("htx_oi_musd", ascending=False)[cols].to_string(index=False))
 
-    C = U[U.usdc_symbol.notna()].sort_values("usdc_turnover_musd", ascending=False)
+    C = BT.merge(BC[["base", "bnb_symbol", "bnb_px", "bnb_turnover_musd", "bnb_rate_bp", "bnb_interval_h"]]
+                 .rename(columns=lambda c: c if c == "base" else c.replace("bnb_", "usdc_")), on="base", how="inner")
     if len(C):
-        C = C.assign(**{"usdt-usdc bp8h": C.bnb_rate_bp8h - C.usdc_rate_bp8h})
-        print(f"\n5. Binance USDC-margined perps of the same coins ({len(C)}): same venue, same margin account under "
-              f"portfolio margin. One print each: a first look, not a result. median USDT minus USDC rate "
-              f"{C['usdt-usdc bp8h'].median():+.2f} bp/8h")
-        print(C[["base", "bnb_turnover_musd", "usdc_turnover_musd", "bnb_rate_bp8h", "usdc_rate_bp8h",
-                 "usdt-usdc bp8h"]].head(30).to_string(index=False))
+        print(f"   open interest for the {len(C)} Binance USDC perps and their USDT twins ...", flush=True)
+        known = U.set_index("base").get("bnb_oi_musd", pd.Series(dtype=float))
+        for i in C.index:
+            for q, col, px in (("usdc", "usdc_symbol", "usdc_px"), ("bnb", "bnb_symbol", "bnb_px")):
+                if q == "bnb" and np.isfinite(_f(known.get(C.at[i, "base"]))):
+                    C.at[i, "bnb_oi_musd"] = known.get(C.at[i, "base"])
+                    continue
+                o = _get(f"{B_API}/fapi/v1/openInterest?symbol={C.at[i, col]}", fatal=False) or {}
+                C.at[i, f"{q}_oi_musd"] = _f(o.get("openInterest")) * C.at[i, px] / 1e6
+                time.sleep(0.12)
+        C["bnb_rate_bp8h"] = C.bnb_rate_bp * 8 / C.bnb_interval_h
+        C["usdc_rate_bp8h"] = C.usdc_rate_bp * 8 / C.usdc_interval_h
+        C["usdc-usdt bp8h"] = C.usdc_rate_bp8h - C.bnb_rate_bp8h
+        C["in_data"] = C.base.isin(have("binanceusdc") & have("binance"))
+        C = C.sort_values("usdc_oi_musd", ascending=False)
+        print(f"\n5. Binance USDC-margined perps with a USDT twin ({len(C)}): both legs on one venue, one margin account."
+              f" Rates are one print each: a first look, not a result.\n   usdc-usdt = what a short USDC / long USDT "
+              f"pair collects per 8 h now; median {C['usdc-usdt bp8h'].median():+.2f} bp, positive in "
+              f"{int((C['usdc-usdt bp8h'] > 0).sum())} of {len(C)}")
+        print(C[["base", "in_data", "usdc_turnover_musd", "usdc_oi_musd", "bnb_turnover_musd", "bnb_oi_musd",
+                 "usdc_rate_bp8h", "bnb_rate_bp8h", "usdc-usdt bp8h"]].to_string(index=False))
+        print(f"\n   fetch their history (Binance only, both quotes; existing files are kept):\n   python research/"
+              f"carryrisk.py fetch --symbols {','.join(C.base)}")
     if a.out:
         out = Path(a.out).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         U.to_csv(out / "universe.csv", index=False)
-        print(f"\nsaved {out / 'universe.csv'} (`capacity` reads it from there)")
+        if len(C):
+            C.to_csv(out / "universe_usdc.csv", index=False)
+        print(f"\nsaved {out / 'universe.csv'}{' and universe_usdc.csv' if len(C) else ''} (`capacity` reads them)")
+    return 0
+
+
+# ── fetch: Binance USDT- and USDC-margined perps, hourly closes and funding (network) ─────────────────────────────
+QUOTE_DIR = {"USDT": "binance", "USDC": "binanceusdc"}
+
+
+def bnb_symbols(exinfo: dict, quote: str) -> dict:
+    """base -> (symbol, units per contract): 1000PEPEUSDC -> ('1000PEPEUSDC', 1000)."""
+    import re
+    out = {}
+    for s in (exinfo or {}).get("symbols", []) or []:
+        if s.get("contractType") != "PERPETUAL" or s.get("status") != "TRADING" or s.get("quoteAsset") != quote:
+            continue
+        raw = str(s.get("baseAsset", "")).upper()
+        m = re.match(r"^(1000000|100000|10000|1000|1M)([A-Z].*)$", raw)
+        mult = (1e6 if m.group(1) == "1M" else float(m.group(1))) if m else 1.0
+        out[_norm_base(raw)] = (s["symbol"], mult)
+    return out
+
+
+def kline_frame(rows: list, mult: float = 1.0) -> pd.DataFrame:
+    """Binance klines -> ts (open time, ms), close, vol, in units of one coin (as fundspread.py writes them)."""
+    if not rows:
+        return pd.DataFrame(columns=["ts", "close", "vol"])
+    df = pd.DataFrame([(int(r[0]), float(r[4]) / mult, float(r[5]) * mult) for r in rows], columns=["ts", "close", "vol"])
+    return df.drop_duplicates("ts").sort_values("ts")
+
+
+def funding_frame(rows: list) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame(columns=["ts", "rate"])
+    df = pd.DataFrame([(int(r["fundingTime"]), float(r["fundingRate"])) for r in rows if r.get("fundingRate") not in
+                       (None, "")], columns=["ts", "rate"])
+    return df.drop_duplicates("ts").sort_values("ts")
+
+
+def cmd_fetch(a) -> int:
+    import time
+    root = Path(a.data).expanduser()
+    since = int(pd.Timestamp(a.since or "2023-01-01").value // 1_000_000)
+    now = int(pd.Timestamp.now(tz="UTC").value // 1_000_000)
+    info = _get(f"{B_API}/fapi/v1/exchangeInfo")
+    maps = {q: bnb_symbols(info, q) for q in QUOTE_DIR}
+    quotes = list(QUOTE_DIR) if a.quote == "both" else [a.quote]
+    bases = [x.strip().upper() for x in a.symbols.split(",") if x.strip()] or sorted(set(maps["USDC"]) & set(maps["USDT"]))
+    print(f"FETCH  Binance {'/'.join(quotes)} perps, hourly closes and funding since {pd.Timestamp(since, unit='ms'):%Y-%m-%d}"
+          f", {len(bases)} coins -> {root}/{{{','.join(QUOTE_DIR[q] for q in quotes)}}}; existing files are "
+          f"{'replaced' if a.overwrite else 'kept'}", flush=True)
+    for b in bases:
+        for q in quotes:
+            d = root / QUOTE_DIR[q]
+            fp, ff = d / f"{b}_perp1h.csv.gz", d / f"{b}_funding.csv.gz"
+            if b not in maps[q]:
+                print(f"   {b:<8} {q}: not listed")
+                continue
+            if fp.exists() and ff.exists() and not a.overwrite:
+                print(f"   {b:<8} {q}: on disk, kept")
+                continue
+            sym, mult = maps[q][b]
+            rows, t = [], since
+            while t < now:
+                r = _get(f"{B_API}/fapi/v1/klines?symbol={sym}&interval=1h&startTime={t}&limit=1000", fatal=False)
+                time.sleep(0.25)
+                if not r:
+                    break
+                rows += r
+                t = int(r[-1][0]) + HOUR
+                if len(r) < 1000:
+                    break
+            fr, t = [], since
+            while t < now:
+                r = _get(f"{B_API}/fapi/v1/fundingRate?symbol={sym}&startTime={t}&limit=1000", fatal=False)
+                time.sleep(0.7)                                   # this endpoint allows 500 requests per 5 minutes
+                if not r:
+                    break
+                fr += r
+                t = int(r[-1]["fundingTime"]) + 1
+                if len(r) < 1000:
+                    break
+            K, F = kline_frame(rows, mult), funding_frame(fr)
+            if not len(K):
+                print(f"   {b:<8} {q}: no candles")
+                continue
+            d.mkdir(parents=True, exist_ok=True)
+            K.to_csv(fp, index=False)
+            F.to_csv(ff, index=False)
+            iv = float(np.median(np.diff(F.ts.to_numpy()))) / HOUR if len(F) > 2 else np.nan
+            print(f"   {b:<8} {q}: {sym}, {len(K):,} hours from {pd.Timestamp(int(K.ts.iloc[0]), unit='ms'):%Y-%m-%d}, "
+                  f"{len(F):,} funding prints every {iv:g} h", flush=True)
     return 0
 
 
@@ -1447,6 +1570,21 @@ def cmd_selftest(a) -> int:
                 f"{bx.bnb_interval_h.iloc[0]:g} h; book within 50 bp bid ${1e3 * dp['htx_bid50_kusd']:.1f} "
                 f"(expect 2.0, 5.0, 1.0; PEPE, 4; 99.9)", ok8))
 
+    # 9) fetch parsing: a 1000-unit contract is written per coin (price / 1000, volume x 1000, same dollars)
+    mp = bnb_symbols({"symbols": [{"symbol": "1000PEPEUSDC", "contractType": "PERPETUAL", "status": "TRADING",
+                                   "baseAsset": "1000PEPE", "quoteAsset": "USDC"},
+                                  {"symbol": "TIAUSDC", "contractType": "PERPETUAL", "status": "TRADING",
+                                   "baseAsset": "TIA", "quoteAsset": "USDC"}]}, "USDC")
+    kf = kline_frame([[1700000000000, "0", "0", "0", "0.012", "5000", 0, "60"],
+                      [1700000000000, "0", "0", "0", "0.012", "5000", 0, "60"]], mp["PEPE"][1])
+    ff = funding_frame([{"fundingTime": 1700006400000, "fundingRate": "0.0001"}, {"fundingTime": 1700006400000,
+                                                                                  "fundingRate": "0.0001"}])
+    ok9 = (mp == {"PEPE": ("1000PEPEUSDC", 1000.0), "TIA": ("TIAUSDC", 1.0)} and len(kf) == 1
+           and abs(kf.close.iloc[0] * kf.vol.iloc[0] - 60) < 1e-9 and abs(kf.close.iloc[0] - 1.2e-5) < 1e-15
+           and len(ff) == 1 and ff.rate.iloc[0] == 1e-4)
+    oks.append((f"fetch parsing: 1000PEPEUSDC -> PEPE x{mp['PEPE'][1]:g}, close {kf.close.iloc[0]:.1e}, traded "
+                f"${kf.close.iloc[0] * kf.vol.iloc[0]:.0f} (expect 1.2e-05, 60); duplicates dropped", ok9))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -1457,7 +1595,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("book", "margin", "stress", "exits", "size", "capacity", "universe", "selftest"):
+    for name in ("book", "margin", "stress", "exits", "size", "capacity", "universe", "fetch", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread")
         p.add_argument("--lagger", default="htx", help="venue holding the shorts")
@@ -1514,11 +1652,13 @@ def main() -> int:
         p.add_argument("--oi-top", type=int, default=0, help="universe: per-symbol requests for the top N by HTX "
                                                              "turnover (0 = all)")
         p.add_argument("--dump", default="", help="universe: folder for the raw API responses")
+        p.add_argument("--quote", default="both", choices=["both", "USDT", "USDC"], help="fetch: which Binance perps")
+        p.add_argument("--overwrite", action="store_true", help="fetch: replace files already on disk")
     a = ap.parse_args()
     if a.out in ("", "none"):
         a.out = ""
     return {"book": cmd_book, "margin": cmd_margin, "stress": cmd_stress, "exits": cmd_exits, "size": cmd_size,
-            "capacity": cmd_capacity, "universe": cmd_universe, "selftest": cmd_selftest}[a.cmd](a)
+            "capacity": cmd_capacity, "universe": cmd_universe, "fetch": cmd_fetch, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
