@@ -23,6 +23,7 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
             USDT twins, for `--lagger hyperliquid --leader binance`
   spread    funding alone, short the lagger / long the leader, over the whole funding history: by pair and year
             (needs no prices, so it reaches further back than `book` where a venue keeps few candles)
+  book/margin --rotate 90,7,0.25: the same rotation inside the price book (gap, costs, margin, liquidations)
   rotate    funding only, out of sample: every few days hold just the pairs with the best recent spread; gain over
             holding every pair, after switching costs, chosen on the first half and reported on the second;
             --lagger htx,hyperliquid ranks the pairs of both venues together
@@ -199,11 +200,63 @@ def _save(a, name: str, df: pd.DataFrame) -> None:
         df.to_csv(out / f"{name}.csv", index=True)
 
 
+# ── rotation inside the price book: hold the pairs with the best recent funding spread ───────────────────────────
+def rotation_mask(B: dict, R: dict, lookback_d: int, hold_d: int, top: float, min_cover: float = 0.8):
+    """Every hold_d days rank the pairs by their funding spread over the previous lookback_d days (past hours only;
+    a pair needs both venues trading in min_cover of them and at the ranking hour) and hold the best `top` share with a
+    positive spread until the next ranking. Returns the mask [hours, pairs], the first hour held, pairs held per
+    ranking."""
+    T, n = B["act"].shape
+    LB, HD = 24 * lookback_d, 24 * hold_d
+    cf = np.vstack([np.zeros((1, n)), np.cumsum(R["fund"], axis=0)])
+    ca = np.vstack([np.zeros((1, n)), np.cumsum(R["a2"].astype(float), axis=0)])
+    mask = np.zeros((T, n), bool)
+    held, first, t = [], T, LB
+    while t < T:
+        sc = cf[t] - cf[t - LB]
+        ok = np.where(((ca[t] - ca[t - LB]) / LB >= min_cover) & B["act"][t])[0]
+        if len(ok):
+            k = max(1, int(round(top * len(ok))))
+            pick = ok[np.argsort(-sc[ok], kind="stable")][:k]
+            pick = pick[sc[pick] > 0]
+            mask[t:t + HD, pick] = True
+            held.append(len(pick))
+            if len(pick) and first == T:
+                first = t
+        t += HD
+    return mask, first, held
+
+
+def _apply_rotate(a, B: dict):
+    """--rotate LOOKBACK_D,HOLD_D,TOP: the rotated book and the every-pair book over the same hours (or None)."""
+    if not getattr(a, "rotate", ""):
+        return B, None, None
+    lb, hd, tp = a.rotate.split(",")
+    lb, hd, tp = int(lb), int(hd), float(tp)
+    mask, first, held = rotation_mask(B, pair_returns(B), lb, hd, tp)
+    if first >= len(B["grid"]):
+        raise SystemExit("rotate: not enough history for the lookback")
+    cut = {k: (v[first:] if isinstance(v, np.ndarray) else v) for k, v in B.items()}
+    cut["grid"] = B["grid"][first:]
+    rot = dict(cut, act=cut["act"] & mask[first:])
+    info = {"lb": lb, "hd": hd, "top": tp, "held": float(np.mean(held)) if held else 0.0, "from": B["grid"][first]}
+    print(f"ROTATED  every {hd} d hold the best {tp:g} of the pairs by funding spread over the last {lb} d (past data "
+          f"only); {info['held']:.1f} of {len(B['names'])} pairs held on average; from {info['from']:%Y-%m-%d}. A pair "
+          f"that leaves is closed at that hour, one that enters opens at the same hour.")
+    return rot, cut, info
+
+
 # ── book ───────────────────────────────────────────────────────────────────────────────────────────────────────
 def cmd_book(a) -> int:
     _fmt()
-    B = load_book(a)
+    B, every, info = _apply_rotate(a, load_book(a))
     R = pair_returns(B)
+    if info is not None:
+        Re = pair_returns(every)
+        ev = _stats(_daily(_book_hourly(Re["net"], Re["a2"]), every["grid"]))
+        rt = _stats(_daily(_book_hourly(R["net"], R["a2"]), B["grid"]))
+        print(f"   same hours, net % a year on notional: rotated {rt.get('%/yr', np.nan):.2f}, every pair "
+              f"{ev.get('%/yr', np.nan):.2f} (before trading costs; `margin --rotate` charges them)")
     g, names, a2 = B["grid"], B["names"], R["a2"]
     yrs_all = len(g) / 8760
     print(f"BOOK  short {B['lagger']} perp, long {B['leader']} perp, equal notional per active pair; {len(names)} pairs, "
@@ -613,7 +666,9 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
 
 def cmd_margin(a) -> int:
     _fmt()
-    B = load_book(a)
+    B, every, info = _apply_rotate(a, load_book(a))
+    if info is not None:
+        a.resize_h = 24 * info["hd"]                           # positions are reset at every re-ranking
     levs = [float(x) for x in a.lev.split(",")]
     Rs = [int(x) for x in a.rebalance_h.split(",")]
     Ds = [int(x) for x in a.delay_h.split(",")]
@@ -643,6 +698,12 @@ def cmd_margin(a) -> int:
                                      **{k: v for k, v in r.items() if not k.startswith("_")}})
     M = pd.DataFrame(rows)
     print(M.to_string(index=False))
+    if info is not None:
+        ref = run_margin(every, a.focus_lev, a.focus_rebalance_h, a.focus_delay_h, mmr, fee, cost, a.focus_trigger, wick,
+                         a.reentry_h, a.naked_h, 720, a.band, splits[0], a.cross)
+        print(f"   every pair over the same hours, {a.focus_lev:g}x, even out every {a.focus_rebalance_h} h, delay "
+              f"{a.focus_delay_h} h, split {splits[0]:g}: {ref['cap%/yr']:.2f}%/yr on capital, max DD "
+              f"{ref['maxDD_cap%']:.2f}%, liquidations {len(ref['_events'])}")
     _save(a, "margin_grid", M.set_index(["split", "lev", "rebalance_h", "delay_h", "trigger"]))
     # the safest setting per leverage
     mg, ml = f"min_margin_{B['lagger']}%", f"min_margin_{B['leader']}%"
@@ -2035,6 +2096,21 @@ def cmd_selftest(a) -> int:
     oks.append((f"rotate: selected {s13:.2f}%/yr, all {a13:.2f}% (expect 10.00, 5.00)", abs(s13 - 10) < 1e-9
                 and abs(a13 - 5) < 1e-9))
 
+    # 14) rotation in the price book: AAA pays 1 bp per 8 h, BBB nothing; the best half is AAA from the first ranking
+    root14 = Path(tempfile.mkdtemp(prefix="carryrisk_"))
+    for b, rr in (("AAA", 1e-4), ("BBB", 0.0)):
+        _write_synth(root14, b, "lag", grid, flat, rr)
+        _write_synth(root14, b, "lead", grid, flat, 0.0)
+    ns14 = argparse.Namespace(lagger="lag", leader="lead", symbols="", since="", until="", data=str(root14),
+                              rotate="30,7,0.5")
+    B14, E14, I14 = _apply_rotate(ns14, load_book(ns14))
+    R14 = pair_returns(B14)
+    ann14 = 100 * _daily(_book_hourly(R14["net"], R14["a2"]), B14["grid"]).iloc[1:-1].mean() * 365
+    i_a, i_b = B14["names"].index("AAA"), B14["names"].index("BBB")
+    ok14 = (B14["act"][:, i_a].all() and not B14["act"][:, i_b].any() and abs(ann14 - 10.95) < 1e-6
+            and I14["from"] == grid[24 * 30])
+    oks.append((f"rotate in the price book: holds AAA only from day 30, {ann14:.2f}%/yr (expect 10.95)", ok14))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -2053,6 +2129,8 @@ def main() -> int:
         p.add_argument("--leader", default="binance", help="venue holding the longs")
         p.add_argument("--symbols", default="", help="base assets; default: every one with files on both venues")
         p.add_argument("--exclude", default="", help="base assets to leave out, e.g. HYPE,BTC")
+        p.add_argument("--rotate", default="", help="book/margin: LOOKBACK_D,HOLD_D,TOP, e.g. 90,7,0.25: hold only the "
+                                                    "pairs with the best recent funding spread")
         p.add_argument("--since", default="")
         p.add_argument("--until", default="")
         p.add_argument("--out", default="~/hma_data/carryrisk", help="where the tables are saved as csv ('' = no)")
