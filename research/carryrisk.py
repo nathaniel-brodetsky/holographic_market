@@ -906,7 +906,28 @@ def margin_weights(a, B: dict) -> np.ndarray | None:
     return np.sqrt(np.maximum(W, 0.0)) if a.weights == "sqrtvol" else np.maximum(W, 0.0)
 
 
-def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float]) -> int:
+def fill_snapshot(B: dict, t: int, K: float, lev: float, wcap: float, cap: np.ndarray) -> pd.DataFrame:
+    """The fill at hour t for a book of K dollars at lev (the replay's rule, at the starting capital; cap = each pair's
+    limit in $ at that hour): each pair's notional per leg ($), share of the book, and size in days of the thinner
+    venue's traded value."""
+    nusd = K * lev / 2.0
+    sc, act, thin = B["SC"][t], B["act"][t], B["THIN"][t]
+    rem, rows = 1.0, []
+    for i in np.argsort(-np.where(np.isfinite(sc), sc, -np.inf), kind="stable"):
+        if rem <= 1e-12:
+            break
+        if not (act[i] and np.isfinite(sc[i]) and sc[i] > 0):
+            continue
+        s = min(rem, wcap if wcap > 0 else 1.0, max(cap[i], 0.0) / nusd if nusd > 0 else 1.0)
+        if s <= 0:
+            continue
+        rem -= s
+        rows.append({"pair": B["names"][i], "$M/leg": s * nusd / 1e6, "% of book": 100 * s,
+                     "days of volume": s * nusd / thin[i] if thin[i] > 0 else np.nan, "_score": float(sc[i])})
+    return pd.DataFrame(rows)
+
+
+def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict | None = None) -> int:
     """margin --capital-musd: the same book at several dollar sizes, with the square-root impact on every trade."""
     Ys = [float(x) for x in a.impact.split(",") if x.strip()]
     levs = [float(x) for x in a.lev.split(",")]
@@ -936,9 +957,28 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float]) -> int:
     if not ml_.any():
         B = dict(B, VLd=B["VGd"])
     mgk, mlk = f"min_margin_{B['lagger']}%", f"min_margin_{B['leader']}%"
+    oip = None
+    if fill and a.max_oi > 0:
+        up = _universe_path(a, B["lagger"])
+        pre = UNIVERSE_FILES.get(B["lagger"], ("", ""))[1]
+        if up is None:
+            raise SystemExit("--max-oi needs the open interest snapshot: run `universe` first")
+        U = pd.read_csv(up).drop_duplicates("base").set_index("base")
+        ratio = (U[f"{pre}_oi_musd"] / U[f"{pre}_turnover_musd"]).replace([np.inf, -np.inf], np.nan)
+        r = np.array([ratio.get(nm, np.nan) for nm in B["names"]], float)
+        med = float(np.nanmedian(r[r > 0])) if (r > 0).any() else 1.0
+        r = np.where(np.isfinite(r) & (r > 0), r, med)
+        oip = r[None, :] * B["VGd"]
+        print(f"   MAX-OI: each pair also at most {100 * a.max_oi:g}% of its open interest, estimated hour by hour as its "
+              f"traded value on {B['lagger']} x its open interest / 24 h volume in {up.name} (median {med:.2f} days; the "
+              f"median stands in for pairs not in it)")
+
+    def capf(fd):
+        c = fd * B["THIN"]
+        return np.minimum(c, a.max_oi * oip) if oip is not None else c
     rows = []
     for fd in fds:
-        Bf = dict(B, CAP=fd * B["THIN"]) if fill else B
+        Bf = dict(B, CAP=capf(fd)) if fill else B
         for L in levs:
             for Y in Ys:
                 for K in caps:
@@ -973,6 +1013,38 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float]) -> int:
         print(f"   {L:g}x, Y {Y:g}: " + ", ".join(parts) + f"; most dollars {best['$M/yr']:,.2f} $M a year at "
               f"{best['capital $M']:,.2f} $M ({best['cap%/yr']:.1f}%)")
     _save(a, "margin_curve", C.set_index(keys))
+    if fill and len(F):
+        up = _universe_path(a, B["lagger"])
+        U = pd.read_csv(up).drop_duplicates("base").set_index("base") if up is not None else None
+        pre = UNIVERSE_FILES.get(B["lagger"], ("", ""))[1]
+        oi = U[f"{pre}_oi_musd"] if U is not None and f"{pre}_oi_musd" in U.columns else None
+        t = len(B["grid"]) - 1
+        lb = info["lb"] if info else 30
+        L0, Y0 = F.lev.iloc[0], F["impact Y"].iloc[0]
+        print(f"\n4. what the book holds at the latest ranking ({B['grid'][t]:%Y-%m-%d}), at {L0:g}x with the frontier's "
+              f"fill limit at Y {Y0:g}; open interest = the {B['lagger']} snapshot in "
+              f"{up.name if up is not None else '(none: run universe first)'}. A pair above 10% of its open interest "
+              f"would push the funding it is paid.")
+        for K in caps:
+            fr = F[(F.lev == L0) & (F["impact Y"] == Y0) & (F["capital $M"] == K)]
+            if not len(fr):
+                continue
+            fd = float(fr["fill days"].iloc[0])
+            S = fill_snapshot(B, t, K * 1e6, L0, a.max_weight, capf(fd)[t])
+            if not len(S):
+                print(f"   {K:,.2f} $M: nothing held at that hour")
+                continue
+            S["spread %/yr"] = 100 * S.pop("_score") * 365 / lb
+            if oi is not None:
+                S["OI $M"] = S.pair.map(oi)
+                S["% of OI"] = 100 * S["$M/leg"] / S["OI $M"]
+            S = S.sort_values("$M/leg", ascending=False)
+            over = int((S["% of OI"] > 10).sum()) if "% of OI" in S else 0
+            big = f"; largest {S['% of OI'].max():.1f}% of OI ({S.loc[S['% of OI'].idxmax(), 'pair']}), {over} pairs " \
+                  f"above 10%" if "% of OI" in S and S["% of OI"].notna().any() else ""
+            print(f"\n   {K:,.2f} $M of capital, fill {fd:g} day: {len(S)} pairs, {S['% of book'].sum():.0f}% invested"
+                  f"{big}")
+            print(S.head(10).to_string(index=False))
     return 0
 
 
@@ -1000,7 +1072,7 @@ def cmd_margin(a) -> int:
     if info is not None:
         a.resize_h = 24 * info["hd"]                           # positions are reset at every re-ranking
     if caps:
-        return margin_curve(a, B, W, caps)
+        return margin_curve(a, B, W, caps, info)
     levs = [float(x) for x in a.lev.split(",")]
     Rs = [int(x) for x in a.rebalance_h.split(",")]
     Ds = [int(x) for x in a.delay_h.split(",")]
@@ -2552,6 +2624,12 @@ def cmd_selftest(a) -> int:
     oks.append((f"size inputs: daily volatility {100 * s21:.2f}%, traded {v21:,.0f} $M a day, capacity {c21:,.0f} $M "
                 f"(expect 4.87, 2,412, 603)", abs(s21 - 0.0487) < 0.001 and abs(v21 - 2412) < 1 and abs(c21 - 603) < 0.5))
 
+    # 22) the fill snapshot repeats the replay's rule: $4M at 2x, capacity A $1M, B $1M, C $10M -> 1, 1, 2 $M per leg
+    S22 = fill_snapshot(dict(B20, THIN=B20["CAP"]), 0, 4e6, 2.0, 0.5, B20["CAP"][0])
+    got22 = dict(zip(S22.pair, S22["$M/leg"].round(6)))
+    oks.append((f"fill snapshot: {got22} $M per leg (expect A 1, B 1, C 2; D never)",
+                got22 == {"A": 1.0, "B": 1.0, "C": 2.0}))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -2577,6 +2655,9 @@ def main() -> int:
         p.add_argument("--capital-musd", default="", help="margin: starting capital(s) in $M, e.g. 0.5,1,2,5,10,20,50: "
                                                           "the book at each size with the impact of its trades")
         p.add_argument("--impact", default="0,0.25,0.5", help="margin --capital-musd: square-root impact coefficient(s) Y")
+        p.add_argument("--max-oi", type=float, default=0.0, help="margin --weights fill: a pair's largest position as a "
+                                                                  "share of its open interest, e.g. 0.1 (needs `universe`; "
+                                                                  "0 = off)")
         p.add_argument("--fill-days", default="0.01,0.03,0.1,0.25", help="margin --weights fill: a pair's largest "
                                                                          "position, in days of the thinner venue's "
                                                                          "traded value (each is tried)")
