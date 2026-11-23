@@ -201,7 +201,21 @@ def _save(a, name: str, df: pd.DataFrame) -> None:
 
 
 # ── rotation inside the price book: hold the pairs with the best recent funding spread ───────────────────────────
-def rotation_mask(B: dict, R: dict, lookback_d: int, hold_d: int, top: float, min_cover: float = 0.8):
+def pick_with_buffer(ranked: list, score: dict, k: int, k_keep: int, prev: set) -> list:
+    """The best k by score (positive only); a pair already held stays while it ranks within the best k_keep, so a pair
+    that slips a few places is not swapped out (fewer trades). ranked: best first."""
+    keepers = [c for c in ranked[:max(k_keep, k)] if c in prev and score[c] > 0]
+    out = list(keepers)
+    for c in ranked:
+        if len(out) >= max(k, len(keepers)):
+            break
+        if c not in out and score[c] > 0:
+            out.append(c)
+    return out
+
+
+def rotation_mask(B: dict, R: dict, lookback_d: int, hold_d: int, top: float, min_cover: float = 0.8,
+                  keep: float = 0.0):
     """Every hold_d days rank the pairs by their funding spread over the previous lookback_d days (past hours only;
     a pair needs both venues trading in min_cover of them and at the ranking hour) and hold the best `top` share with a
     positive spread until the next ranking. Returns the mask [hours, pairs], the first hour held, pairs held per
@@ -211,14 +225,15 @@ def rotation_mask(B: dict, R: dict, lookback_d: int, hold_d: int, top: float, mi
     cf = np.vstack([np.zeros((1, n)), np.cumsum(R["fund"], axis=0)])
     ca = np.vstack([np.zeros((1, n)), np.cumsum(R["a2"].astype(float), axis=0)])
     mask = np.zeros((T, n), bool)
-    held, first, t = [], T, LB
+    held, first, t, prev = [], T, LB, set()
     while t < T:
         sc = cf[t] - cf[t - LB]
         ok = np.where(((ca[t] - ca[t - LB]) / LB >= min_cover) & B["act"][t])[0]
         if len(ok):
             k = max(1, int(round(top * len(ok))))
-            pick = ok[np.argsort(-sc[ok], kind="stable")][:k]
-            pick = pick[sc[pick] > 0]
+            ranked = [int(i) for i in ok[np.argsort(-sc[ok], kind="stable")]]
+            pick = pick_with_buffer(ranked, {i: sc[i] for i in ranked}, k, int(round(keep * len(ok))), prev)
+            prev = set(pick)
             mask[t:t + HD, pick] = True
             held.append(len(pick))
             if len(pick) and first == T:
@@ -231,9 +246,10 @@ def _apply_rotate(a, B: dict):
     """--rotate LOOKBACK_D,HOLD_D,TOP: the rotated book and the every-pair book over the same hours (or None)."""
     if not getattr(a, "rotate", ""):
         return B, None, None
-    lb, hd, tp = a.rotate.split(",")
-    lb, hd, tp = int(lb), int(hd), float(tp)
-    mask, first, held = rotation_mask(B, pair_returns(B), lb, hd, tp)
+    v = a.rotate.split(",")
+    lb, hd, tp = int(v[0]), int(v[1]), float(v[2])
+    kp = float(v[3]) if len(v) > 3 else 0.0
+    mask, first, held = rotation_mask(B, pair_returns(B), lb, hd, tp, keep=kp)
     if first >= len(B["grid"]):
         raise SystemExit("rotate: not enough history for the lookback")
     cut = {k: (v[first:] if isinstance(v, np.ndarray) else v) for k, v in B.items()}
@@ -241,8 +257,9 @@ def _apply_rotate(a, B: dict):
     rot = dict(cut, act=cut["act"] & mask[first:])
     info = {"lb": lb, "hd": hd, "top": tp, "held": float(np.mean(held)) if held else 0.0, "from": B["grid"][first]}
     print(f"ROTATED  every {hd} d hold the best {tp:g} of the pairs by funding spread over the last {lb} d (past data "
-          f"only); {info['held']:.1f} of {len(B['names'])} pairs held on average; from {info['from']:%Y-%m-%d}. A pair "
-          f"that leaves is closed at that hour, one that enters opens at the same hour.")
+          f"only){f'; a held pair stays while in the best {kp:g}' if kp > tp else ''}; {info['held']:.1f} of "
+          f"{len(B['names'])} pairs held on average; from {info['from']:%Y-%m-%d}. A pair that leaves is closed at that "
+          f"hour, one that enters opens at the same hour.")
     return rot, cut, info
 
 
@@ -1442,14 +1459,18 @@ def cmd_universe(a) -> int:
         X["in_data"] = X.base.isin(have("hyperliquid") & have("binance"))
         if bands:
             print(f"   Hyperliquid order books for {len(X)} coins ...", flush=True)
-            for i in X.index:
-                lv = (_post(HL_API, {"type": "l2Book", "coin": X.at[i, "hl_coin"]}, fatal=False) or {}).get("levels")
-                if isinstance(lv, list) and len(lv) == 2:
-                    bk = {"bids": [[x.get("px"), x.get("sz")] for x in lv[0]],
-                          "asks": [[x.get("px"), x.get("sz")] for x in lv[1]]}
-                    for k, v in depth_usd(bk, 1.0, bands, "hl").items():
-                        X.at[i, k] = v
-                time.sleep(0.1)
+            for i in X.index:                                 # 20 levels a side: full precision, then 4 significant
+                for body in ({"type": "l2Book", "coin": X.at[i, "hl_coin"]},          # figures (1-10 bp a level) to
+                             {"type": "l2Book", "coin": X.at[i, "hl_coin"], "nSigFigs": 4}):   # reach 50 bp
+                    lv = (_post(HL_API, body, fatal=False) or {}).get("levels")
+                    if isinstance(lv, list) and len(lv) == 2:
+                        bk = {"bids": [[x.get("px"), x.get("sz")] for x in lv[0]],
+                              "asks": [[x.get("px"), x.get("sz")] for x in lv[1]]}
+                        for k, v in depth_usd(bk, 1.0, bands, "hl").items():
+                            old = X.at[i, k] if k in X.columns else np.nan
+                            X.at[i, k] = v if k == "hl_spread_bp" and "nSigFigs" not in body else (
+                                np.nanmax([old, v]) if k != "hl_spread_bp" else old)
+                    time.sleep(0.1)
         X = X.sort_values("hl_oi_musd", ascending=False)
         hb = X.base.isin(["BTC", "ETH"])
         hx = U[~U.base.isin(["BTC", "ETH"])]
@@ -1818,7 +1839,8 @@ def cmd_spread(a) -> int:
 
 
 # ── rotate: hold only the pairs whose funding spread has been best lately (funding only, out of sample) ─────────
-def rotate_backtest(D: pd.DataFrame, lookback: int, hold: int, top: float, cost: float, min_cover: float = 0.8) -> dict:
+def rotate_backtest(D: pd.DataFrame, lookback: int, hold: int, top: float, cost: float, min_cover: float = 0.8,
+                    keep: float = 0.0) -> dict:
     """D: daily funding spread per pair (fraction of notional; NaN when the pair is not on both venues). Every `hold`
     days rank the pairs by their spread over the previous `lookback` days and hold the best `top` share of them (only
     those with a positive past spread), equal notional, for the next `hold` days. A pair that enters or leaves costs
@@ -1838,7 +1860,7 @@ def rotate_backtest(D: pd.DataFrame, lookback: int, hold: int, top: float, cost:
             continue
         k = max(1, int(round(top * len(score))))
         rk = score.sort_values(ascending=False)
-        sel = [c for c in rk.index[:k] if rk[c] > 0]
+        sel = pick_with_buffer(list(rk.index), rk.to_dict(), k, int(round(keep * len(score))), prev)
         bot = list(rk.index[-k:])
         m = len(nxt)
         if sel:
@@ -1878,12 +1900,14 @@ def cmd_rotate(a) -> int:
     rows = []
     for lb in (int(x) for x in a.lookbacks_d.split(",")):
         for hd in (int(x) for x in a.holds_d.split(",")):
-            for tp in (float(x) for x in a.tops.split(",")):
-                r = rotate_backtest(D, lb, hd, tp, cost)
+            for tp, kp in ((float(x), float(y)) for x in a.tops.split(",") for y in a.keeps.split(",")):
+                if 0 < kp <= tp:
+                    continue
+                r = rotate_backtest(D, lb, hd, tp, cost, keep=kp)
                 s, al, bt = r["sel"], r["all"], r["bot"]
                 h1, h2 = s.index < split, s.index >= split
                 ann = lambda x: 100 * x.mean() * 365 if len(x) else np.nan   # noqa: E731
-                rows.append({"lookback_d": lb, "hold_d": hd, "top": tp, "pairs held": r["held"],
+                rows.append({"lookback_d": lb, "hold_d": hd, "top": tp, "keep": kp, "pairs held": r["held"],
                              "selected %/yr": ann(s), "all %/yr": ann(al), "worst share %/yr": ann(bt),
                              "gain %/yr": ann(s) - ann(al), "gain 1st half": ann(s[h1]) - ann(al[h1]),
                              "gain 2nd half": ann(s[h2]) - ann(al[h2]), "turnover/rebalance": r["turnover"],
@@ -1898,9 +1922,9 @@ def cmd_rotate(a) -> int:
     print(Z.to_string(index=False))
     best = Z.sort_values("gain 1st half", ascending=False).iloc[0]
     print(f"\n   chosen on the first half: lookback {int(best.lookback_d)} d, hold {int(best.hold_d)} d, top "
-          f"{best.top:g}: gain {best['gain 1st half']:+.2f}%/yr in the first half, {best['gain 2nd half']:+.2f}%/yr in "
+          f"{best.top:g}, keep {best.keep:g}: gain {best['gain 1st half']:+.2f}%/yr in the first half, {best['gain 2nd half']:+.2f}%/yr in "
           f"the second (the honest number), {best['pairs held']:.0f} pairs held of {D.shape[1]}")
-    _save(a, f"rotate_{'_'.join(lags)}_{a.leader}", Z.set_index(["lookback_d", "hold_d", "top"]))
+    _save(a, f"rotate_{'_'.join(lags)}_{a.leader}", Z.set_index(["lookback_d", "hold_d", "top", "keep"]))
     return 0
 
 
@@ -2127,6 +2151,13 @@ def cmd_selftest(a) -> int:
             and I14["from"] == grid[24 * 30])
     oks.append((f"rotate in the price book: holds AAA only from day 30, {ann14:.2f}%/yr (expect 10.95)", ok14))
 
+    # 15) buffer: held {A, B}, top 2 of 4; B slips to third: without a buffer it is swapped for C, with keep 3 it stays
+    sc15 = {"A": 4.0, "C": 3.0, "B": 2.0, "D": 1.0}
+    rk15 = ["A", "C", "B", "D"]
+    p0, p1 = pick_with_buffer(rk15, sc15, 2, 0, {"A", "B"}), pick_with_buffer(rk15, sc15, 2, 3, {"A", "B"})
+    oks.append((f"rotation buffer: without {sorted(p0)}, with keep 3 {sorted(p1)} (expect [A, C], [A, B])",
+                sorted(p0) == ["A", "C"] and sorted(p1) == ["A", "B"]))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -2145,8 +2176,9 @@ def main() -> int:
         p.add_argument("--leader", default="binance", help="venue holding the longs")
         p.add_argument("--symbols", default="", help="base assets; default: every one with files on both venues")
         p.add_argument("--exclude", default="", help="base assets to leave out, e.g. HYPE,BTC")
-        p.add_argument("--rotate", default="", help="book/margin: LOOKBACK_D,HOLD_D,TOP, e.g. 90,7,0.25: hold only the "
-                                                    "pairs with the best recent funding spread")
+        p.add_argument("--rotate", default="", help="book/margin/capacity: LOOKBACK_D,HOLD_D,TOP[,KEEP], e.g. 30,7,0.5,"
+                                                    "0.75: hold the best TOP share by recent funding spread; a held "
+                                                    "pair stays while in the best KEEP share")
         p.add_argument("--since", default="")
         p.add_argument("--until", default="")
         p.add_argument("--out", default="~/hma_data/carryrisk", help="where the tables are saved as csv ('' = no)")
@@ -2202,6 +2234,8 @@ def main() -> int:
         p.add_argument("--lookbacks-d", default="30,90,180", help="rotate: days of past spread used to rank")
         p.add_argument("--holds-d", default="7,30", help="rotate: days between re-rankings")
         p.add_argument("--tops", default="0.25,0.5", help="rotate: share of the pairs held")
+        p.add_argument("--keeps", default="0", help="rotate: a held pair stays while it ranks within this share "
+                                                    "(0 = no buffer), e.g. 0,0.75")
         p.add_argument("--venue", default="binance", choices=["binance", "hyperliquid"], help="fetch: which venue")
         p.add_argument("--hl-top", type=int, default=30, help="universe/fetch: Hyperliquid coins by open interest")
         p.add_argument("--overwrite", action="store_true", help="fetch: replace files already on disk")
