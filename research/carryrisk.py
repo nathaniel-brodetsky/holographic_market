@@ -418,7 +418,7 @@ def _tcost(cost, Y, K, sig, vol, x):
 
 @njit(cache=True)
 def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band, split,
-            cross, W, wcap, LEV, K, Y, SIG, VGd, VLd, CAP, SC, fill):
+            cross, W, wcap, LEV, K, Y, SIG, VGd, VLd, CAP, SC, fill, yG, yL, cG, cL):
     """Hour-by-hour replay of the static book on two cross-margin accounts (lagger G: shorts, leader L: longs).
     Every R hours equity is moved so the lagger holds `split` of it and the leader the rest (no trading); a transfer leaves at once and arrives D hours
     later. Positions are reset to lev x equity/2 per venue, equal notional per trading pair, every RZ hours, or sooner
@@ -432,7 +432,8 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
     K: the starting capital in dollars; with Y > 0 every trade also pays the square-root impact on its own venue
     (SIG daily volatility, VGd / VLd daily traded value in $). fill = 1: at a reset the pairs are filled best first by
     SC, each up to wcap of the target notional and CAP dollars, until the target is used (what no pair can take stays
-    in cash).
+    in cash). yG, yL: the collateral's own yield a year on each venue (paid hourly on that account's positive equity;
+    money in transit earns nothing); cG, cL: its collateral value ratio there (margin counts cG x equity).
     A liquidated account loses its positions and fee x notional (its equity cannot go below zero); the other venue's
     legs are closed naked_h hours later (0 = at the same close, 1 = at the next one). Then equity is evened out and the
     book reopens once the transfer has arrived and reentry_h hours have passed."""
@@ -466,6 +467,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
     psum = 0.0                                                # equity at the start of the hour, summed over hours
     csum = 0.0
     isum = 0.0                                                # of which square-root impact
+    ysum = 0.0                                                # the collateral's own yield
     inv_acc = 0.0                                             # notional / target, and pairs held, summed over hours
     np_acc = 0.0
     nh = 0
@@ -499,6 +501,11 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 lastL[i] = l_
         fsum += fc * inv0
         psum += pc * inv0
+        if t >= t0 and (yG != 0.0 or yL != 0.0):              # the collateral earns its own yield
+            yc = max(EG, 0.0) * yG / 8760.0 + max(EL, 0.0) * yL / 8760.0
+            EG += max(EG, 0.0) * yG / 8760.0
+            EL += max(EL, 0.0) * yL / 8760.0
+            ysum += yc * inv0
         while hG < nG_ and qGt[hG] <= t:                       # transfers that have landed
             EG += qGa[hG]
             pG -= qGa[hG]
@@ -567,13 +574,13 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
         liqL = False
         if cross == 1 and NG + NL > 0.0:                     # one pooled account
             NN = NG + NL
-            r = (EG + EL - wick * NN) / NN
+            r = (cG * EG + cL * EL - wick * NN) / NN
             if r < rG_min:
                 rG_min = r
                 rL_min = r
                 tG_min = t
                 tL_min = t
-            if EG + EL - wick * NN < mmr * NN:
+            if cG * EG + cL * EL - wick * NN < mmr * NN:
                 ev_t[nev] = t
                 ev_v[nev] = 2
                 nev += 1
@@ -589,18 +596,18 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
             NG = 0.0 if flat_t == t else NG
             NL = 0.0 if flat_t == t else NL
         if cross == 0 and NG > 0.0:
-            r = (EG - wick * NG) / NG
+            r = (cG * EG - wick * NG) / NG
             if r < rG_min:
                 rG_min = r
                 tG_min = t
-            if EG - wick * NG < mmr * NG:
+            if cG * EG - wick * NG < mmr * NG:
                 liqG = True
         if cross == 0 and NL > 0.0:
-            r = (EL - wick * NL) / NL
+            r = (cL * EL - wick * NL) / NL
             if r < rL_min:
                 rL_min = r
                 tL_min = t
-            if EL - wick * NL < mmr * NL:
+            if cL * EL - wick * NL < mmr * NL:
                 liqL = True
         if liqG:
             ev_t[nev] = t
@@ -793,13 +800,14 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
             nh += 1
     nh = max(nh, 1)
     return (eq, rG_min, rL_min, ev_t[:nev], ev_v[:nev], paid, tG_min, tL_min, fsum, psum, csum, isum, inv_acc / nh,
-            np_acc / nh)
+            np_acc / nh, ysum)
 
 
 def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost: float, trig: float, wick: float,
                reentry_h: int = 24, naked_h: int = 1, resize_h: int = 720, band: float = 0.25,
                split: float = 0.5, cross: bool = False, W: np.ndarray | None = None, wcap: float = 0.0,
-               LEV: np.ndarray | None = None, K: float = 0.0, Y: float = 0.0, fill: bool = False) -> dict:
+               LEV: np.ndarray | None = None, K: float = 0.0, Y: float = 0.0, fill: bool = False,
+               cyield: tuple = (0.0, 0.0), cratio: tuple = (1.0, 1.0)) -> dict:
     """K: the starting capital in dollars (0 = scale-free, no impact); Y: the square-root impact coefficient; fill: fill
     the pairs best first (by B["SC"]) up to wcap and B["CAP"]. The size inputs come from size_inputs() stored in B."""
     act = B["act"]
@@ -820,8 +828,8 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
                   t0, int(reentry_h), int(naked_h), int(resize_h), float(band), float(split), int(bool(cross)), f64(W),
                   float(wcap), f64(LEV), float(K), float(Y), f64(B.get("SIG", z)), f64(B.get("VGd", z)),
                   f64(B.get("VLd", z)), f64(B.get("CAP", z)), f64(np.where(np.isfinite(SC), SC, -1e300)),
-                  int(bool(fill)))
-    eq, rgm, rlm, et, ev, paid, tgm, tlm, fs, ps, cs, isum, invf, npair = out
+                  int(bool(fill)), float(cyield[0]), float(cyield[1]), float(cratio[0]), float(cratio[1]))
+    eq, rgm, rlm, et, ev, paid, tgm, tlm, fs, ps, cs, isum, invf, npair, ys = out
     e = pd.Series(eq[t0:], index=B["grid"][t0:])
     yrs = len(e) / 8760
     dd = e / e.cummax() - 1
@@ -833,7 +841,8 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
             "min_margin_" + B["leader"] + "%": 100 * rlm if rlm < 1e8 else np.nan,
             "cap%/yr": 100 * (g_end ** (1 / yrs) - 1) if g_end > 0 else -100.0, "maxDD_cap%": 100 * dd.min(),
             "fund_cap%/yr": 100 * fs / yrs, "price_cap%/yr": 100 * ps / yrs,
-            "costs_cap%/yr": 100 * cs / yrs, "impact_cap%/yr": 100 * isum / yrs, "invested%": 100 * invf,
+            "costs_cap%/yr": 100 * cs / yrs, "impact_cap%/yr": 100 * isum / yrs, "yield_cap%/yr": 100 * ys / yrs,
+            "invested%": 100 * invf,
             "pairs_held": npair, "_events": [(B["grid"][t], "GLP"[v]) for t, v in zip(et, ev)],
             "_eq": e, "_thin": (B["grid"][tgm], B["grid"][tlm])}
 
@@ -906,6 +915,22 @@ def margin_weights(a, B: dict) -> np.ndarray | None:
     return np.sqrt(np.maximum(W, 0.0)) if a.weights == "sqrtvol" else np.maximum(W, 0.0)
 
 
+def _collateral(a) -> tuple[tuple, tuple]:
+    """--collateral-yield G,L (%% a year) and --collateral-ratio G,L: the lagger's and the leader's collateral."""
+    yv = [float(x) / 100 for x in (getattr(a, "collateral_yield", "") or "0,0").split(",")]
+    cv = [float(x) for x in (getattr(a, "collateral_ratio", "") or "1,1").split(",")]
+    yv, cv = (yv * 2)[:2], (cv * 2)[:2]
+    return (yv[0], yv[1]), (cv[0], cv[1])
+
+
+def _coll_desc(a) -> str:
+    (yg, yl), (cg, cl) = _collateral(a)
+    if yg == yl == 0 and cg == cl == 1:
+        return ""
+    return (f"; collateral earns {100 * yg:g}% / {100 * yl:g}% a year and counts {cg:g} / {cl:g} as margin on the "
+            f"lagger / leader")
+
+
 def cap_stats(e: pd.Series) -> dict:
     """Risk of the equity curve on capital, from daily closes: volatility a year, Sharpe (mean / std x sqrt 365, no
     risk-free rate taken off), worst day, worst 30 days and the share of calendar months that ended up."""
@@ -954,7 +979,7 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
     mg_, ml_ = held & (VGd > 0), held & (VLd > 0)
     print(f"CURVE  the book at each starting capital: lev {','.join(f'{x:g}' for x in levs)}, even out every "
           f"{a.focus_rebalance_h} h, delay {a.focus_delay_h} h, trigger {a.focus_trigger:g}, split {sp:g}, cost "
-          f"{a.cost_bp:g} bp per side, wick {a.wick_pct:g}%.\n   Every trade also pays the square-root impact on its "
+          f"{a.cost_bp:g} bp per side, wick {a.wick_pct:g}%{_coll_desc(a)}.\n   Every trade also pays the square-root impact on its "
           f"own venue: Y x the pair's daily volatility x sqrt(trade $ / that venue's daily traded value $), both over "
           f"the previous 30 d.\n   Y = 0: no impact (the scale-free result); 0.5-1 is the range usually measured on "
           f"stocks and futures for orders worked through the day. A model, not a measurement.\n   "
@@ -1000,18 +1025,18 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
                 for K in caps:
                     r = run_margin(Bf, L, a.focus_rebalance_h, a.focus_delay_h, mmr, fee, cost, a.focus_trigger, wick,
                                    a.reentry_h, a.naked_h, a.resize_h, a.band, sp, a.cross, W, a.max_weight, None,
-                                   K * 1e6, Y, fill)
+                                   K * 1e6, Y, fill, *_collateral(a))
                     rows.append({"lev": L, "impact Y": Y, "capital $M": K, "fill days": fd, "cap%/yr": r["cap%/yr"],
                                  "$M/yr": K * r["cap%/yr"] / 100, **cap_stats(r["_eq"]), "maxDD_cap%": r["maxDD_cap%"],
                                  "min_margin%": np.nanmin([r[mgk], r[mlk]]), "liq": len(r["_events"]),
                                  "invested%": r["invested%"], "pairs held": r["pairs_held"],
-                                 "fund_cap%/yr": r["fund_cap%/yr"], "costs_cap%/yr": r["costs_cap%/yr"],
-                                 "of which impact": r["impact_cap%/yr"]})
+                                 "fund_cap%/yr": r["fund_cap%/yr"], "yield_cap%/yr": r["yield_cap%/yr"],
+                                 "costs_cap%/yr": r["costs_cap%/yr"], "of which impact": r["impact_cap%/yr"]})
     C = pd.DataFrame(rows).sort_values(["lev", "impact Y", "capital $M", "fill days"])
     if not fill:
         C = C.drop(columns=["fill days"])
     print("\n1. every run (invested% = average notional / target; pairs held = average over the hours; vol, Sharpe and "
-          "the worst windows from daily equity on capital, no risk-free rate taken off: idle cash earns nothing here)")
+          "the worst windows from daily equity on capital, no risk-free rate taken off: cash earns only --collateral-yield)")
     print(C.to_string(index=False))
     keys = ["lev", "impact Y", "capital $M"]
     ok = C[C.liq == 0]
@@ -1149,7 +1174,7 @@ def cmd_margin(a) -> int:
           f"an account falls below trigger x maintenance (0 = off). min_margin = lowest equity / notional seen.\n   split = "
           f"share of equity kept on {B['lagger']}: its own leverage is lev x 0.5 / split, and it is what a {B['lagger']} "
           f"default takes.\n   fund / price / costs = each hour's funding, price P&L and trading costs over that hour's "
-          f"equity, per year (they add up to the log growth, before liquidation fees)." + ("\n   CROSS: both legs in one margin account (prime broker / unified account): "
+          f"equity, per year (they add up to the log growth, before liquidation fees){_coll_desc(a)}." + ("\n   CROSS: both legs in one margin account (prime broker / unified account): "
                                "rebalance, delay, trigger and split do not apply." if a.cross else ""))
     dyn = [float(x) for x in a.lev_dyn.split(",")] if a.lev_dyn else None
     if dyn:
@@ -1165,7 +1190,8 @@ def cmd_margin(a) -> int:
                     for tr in trigs:
                         r = run_margin(B, L, R, D, mmr, fee, cost, tr, wick, a.reentry_h, a.naked_h, a.resize_h,
                                        a.band, sp, a.cross, W, a.max_weight,
-                                       dyn_leverage(bG, bL, L, dyn[0], dyn[1]) if dyn else None)
+                                       dyn_leverage(bG, bL, L, dyn[0], dyn[1]) if dyn else None,
+                                       cyield=_collateral(a)[0], cratio=_collateral(a)[1])
                         keep[(sp, L, R, D, tr)] = r
                         rows.append({"split": sp, "lev": L, "rebalance_h": R, "delay_h": D, "trigger": tr,
                                      **{k: v for k, v in r.items() if not k.startswith("_")}})
@@ -1173,7 +1199,8 @@ def cmd_margin(a) -> int:
     print(M.to_string(index=False))
     if info is not None:
         ref = run_margin(every, a.focus_lev, a.focus_rebalance_h, a.focus_delay_h, mmr, fee, cost, a.focus_trigger, wick,
-                         a.reentry_h, a.naked_h, 720, a.band, splits[0], a.cross, margin_weights(a, every), a.max_weight)
+                         a.reentry_h, a.naked_h, 720, a.band, splits[0], a.cross, margin_weights(a, every), a.max_weight,
+                         cyield=_collateral(a)[0], cratio=_collateral(a)[1])
         print(f"   every pair over the same hours, {a.focus_lev:g}x, even out every {a.focus_rebalance_h} h, delay "
               f"{a.focus_delay_h} h, split {splits[0]:g}: {ref['cap%/yr']:.2f}%/yr on capital, max DD "
               f"{ref['maxDD_cap%']:.2f}%, liquidations {len(ref['_events'])}")
@@ -2579,7 +2606,7 @@ def cmd_selftest(a) -> int:
     ns.data = str(root)
     rf = run_margin(load_book(ns), 2, 24, 2, 0.01, 0.01, 3e-4, 0.0, 0.0, cross=True)
     lg = 100 * np.log(1 + rf["cap%/yr"] / 100)
-    sm = rf["fund_cap%/yr"] + rf["price_cap%/yr"] - rf["costs_cap%/yr"]
+    sm = rf["fund_cap%/yr"] + rf["price_cap%/yr"] - rf["costs_cap%/yr"] + rf["yield_cap%/yr"]
     oks.append((f"replay attribution: funding {rf['fund_cap%/yr']:.2f} + price {rf['price_cap%/yr']:.2f} - costs "
                 f"{rf['costs_cap%/yr']:.2f} = {sm:.2f}%/yr vs log growth {lg:.2f} (expect equal; funding near 10.9)",
                 abs(sm - lg) < 0.05 and abs(rf["price_cap%/yr"]) < 1e-9 and 10.0 < rf["fund_cap%/yr"] < 11.0))
@@ -2695,6 +2722,19 @@ def cmd_selftest(a) -> int:
     oks.append((f"risk on capital: Sharpe {c23['sharpe']:.2f}, worst day {c23['worst day%']:.2f}% (expect {sh:.2f}, -0.10)",
                 abs(c23["sharpe"] - sh) < 1e-6 and abs(c23["worst day%"] + 0.1) < 1e-9))
 
+    # 24) collateral yield: one flat pair, no funding, no costs; the lagger's half of the capital earns 4% a year, the
+    #     leader's nothing -> about 2% a year on capital
+    r24 = run_margin(B19, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True, cyield=(0.04, 0.0))
+    oks.append((f"collateral yield: {r24['yield_cap%/yr']:.2f}%/yr on capital, growth {r24['cap%/yr']:.2f}% (expect about 2.00, "
+                f"2.02)", abs(r24["yield_cap%/yr"] - 2.0) < 0.02 and abs(r24["cap%/yr"] - 2.02) < 0.03))
+
+    # 25) collateral value ratio: the 25% spike at 3x leaves the lagger 0.125 against 1.875 of notional (6.7%): no
+    #     liquidation; if its collateral counts only 10%, 0.7% is below the 1% maintenance -> liquidated
+    r25a = run_margin(B2, 3, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0)
+    r25b = run_margin(B2, 3, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cratio=(0.1, 1.0))
+    oks.append((f"collateral value ratio: 25% spike at 3x, liquidations with full value {r25a['liq_lag']}, counted at 10% "
+                f"{r25b['liq_lag']} (expect 0, 1)", r25a["liq_lag"] == 0 and r25b["liq_lag"] == 1))
+
     # 22) the fill snapshot repeats the replay's rule: $4M at 2x, capacity A $1M, B $1M, C $10M -> 1, 1, 2 $M per leg
     S22 = fill_snapshot(dict(B20, THIN=B20["CAP"]), 0, 4e6, 2.0, 0.5, B20["CAP"][0])
     got22 = dict(zip(S22.pair, S22["$M/leg"].round(6)))
@@ -2726,6 +2766,11 @@ def main() -> int:
         p.add_argument("--capital-musd", default="", help="margin: starting capital(s) in $M, e.g. 0.5,1,2,5,10,20,50: "
                                                           "the book at each size with the impact of its trades")
         p.add_argument("--impact", default="0,0.25,0.5", help="margin --capital-musd: square-root impact coefficient(s) Y")
+        p.add_argument("--collateral-yield", default="0,0", help="margin: yield of the collateral itself, %% a year, on "
+                                                                 "the lagger and the leader, e.g. 2,4 (USDC lent on "
+                                                                 "Hyperliquid, a Treasury fund on Binance)")
+        p.add_argument("--collateral-ratio", default="1,1", help="margin: how much of that collateral counts as margin "
+                                                                 "on each venue, e.g. 1,0.95")
         p.add_argument("--max-oi", type=float, default=0.0, help="margin --weights fill: a pair's largest position as a "
                                                                   "share of its open interest, e.g. 0.1 (needs `universe`; "
                                                                   "0 = off)")
