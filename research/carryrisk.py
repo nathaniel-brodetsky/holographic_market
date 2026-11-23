@@ -964,14 +964,16 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
         if up is None:
             raise SystemExit("--max-oi needs the open interest snapshot: run `universe` first")
         U = pd.read_csv(up).drop_duplicates("base").set_index("base")
-        ratio = (U[f"{pre}_oi_musd"] / U[f"{pre}_turnover_musd"]).replace([np.inf, -np.inf], np.nan)
-        r = np.array([ratio.get(nm, np.nan) for nm in B["names"]], float)
+        oi_now = U[f"{pre}_oi_musd"] * 1e6
+        vnow = B["VGd"][-1]
+        r = np.array([oi_now.get(nm, np.nan) / vnow[i] if vnow[i] > 0 else np.nan for i, nm in enumerate(B["names"])],
+                     float)                                       # open interest now / traded value now (30-day mean)
         med = float(np.nanmedian(r[r > 0])) if (r > 0).any() else 1.0
         r = np.where(np.isfinite(r) & (r > 0), r, med)
         oip = r[None, :] * B["VGd"]
         print(f"   MAX-OI: each pair also at most {100 * a.max_oi:g}% of its open interest, estimated hour by hour as its "
-              f"traded value on {B['lagger']} x its open interest / 24 h volume in {up.name} (median {med:.2f} days; the "
-              f"median stands in for pairs not in it)")
+              f"30-day traded value on {B['lagger']} x (its open interest in {up.name} / that traded value at the last "
+              f"hour) (median {med:.2f} days; the median stands in for pairs not in it)")
 
     def capf(fd):
         c = fd * B["THIN"]
@@ -1018,19 +1020,22 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
         U = pd.read_csv(up).drop_duplicates("base").set_index("base") if up is not None else None
         pre = UNIVERSE_FILES.get(B["lagger"], ("", ""))[1]
         oi = U[f"{pre}_oi_musd"] if U is not None and f"{pre}_oi_musd" in U.columns else None
-        t = len(B["grid"]) - 1
+        T = len(B["grid"])
+        HD = 24 * (info["hd"] if info else 30)
         lb = info["lb"] if info else 30
+        rk = list(range(0, T, HD))                                # the ranking hours
         L0, Y0 = F.lev.iloc[0], F["impact Y"].iloc[0]
-        print(f"\n4. what the book holds at the latest ranking ({B['grid'][t]:%Y-%m-%d}), at {L0:g}x with the frontier's "
-              f"fill limit at Y {Y0:g}; open interest = the {B['lagger']} snapshot in "
+        print(f"\n4. what the book holds at the latest ranking ({B['grid'][rk[-1]]:%Y-%m-%d}), at {L0:g}x with the "
+              f"frontier's fill limit at Y {Y0:g}; open interest = the {B['lagger']} snapshot in "
               f"{up.name if up is not None else '(none: run universe first)'}. A pair above 10% of its open interest "
               f"would push the funding it is paid.")
+        prev = None
         for K in caps:
             fr = F[(F.lev == L0) & (F["impact Y"] == Y0) & (F["capital $M"] == K)]
             if not len(fr):
                 continue
             fd = float(fr["fill days"].iloc[0])
-            S = fill_snapshot(B, t, K * 1e6, L0, a.max_weight, capf(fd)[t])
+            S = fill_snapshot(B, rk[-1], K * 1e6, L0, a.max_weight, capf(fd)[rk[-1]])
             if not len(S):
                 print(f"   {K:,.2f} $M: nothing held at that hour")
                 continue
@@ -1039,12 +1044,54 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
                 S["OI $M"] = S.pair.map(oi)
                 S["% of OI"] = 100 * S["$M/leg"] / S["OI $M"]
             S = S.sort_values("$M/leg", ascending=False)
-            over = int((S["% of OI"] > 10).sum()) if "% of OI" in S else 0
+            over = int((S["% of OI"].round(1) > 10.0).sum()) if "% of OI" in S else 0
             big = f"; largest {S['% of OI'].max():.1f}% of OI ({S.loc[S['% of OI'].idxmax(), 'pair']}), {over} pairs " \
                   f"above 10%" if "% of OI" in S and S["% of OI"].notna().any() else ""
-            print(f"\n   {K:,.2f} $M of capital, fill {fd:g} day: {len(S)} pairs, {S['% of book'].sum():.0f}% invested"
-                  f"{big}")
-            print(S.head(10).to_string(index=False))
+            print(f"\n   {K:,.2f} $M of capital, fill {fd:g} day: {len(S)} pairs, {S['$M/leg'].sum():,.1f} $M per leg = "
+                  f"{S['% of book'].sum():.0f}% invested{big}")
+            key = tuple(S.pair) + tuple(S["$M/leg"].round(3))
+            print("   (the same holdings as the size above: every pair is at its limit)" if key == prev else
+                  S.head(10).to_string(index=False))
+            prev = key
+        fdm = max(fds)
+        cap_all = capf(fdm)
+        rows = []
+        for t in rk:
+            el = B["act"][t] & np.isfinite(B["SC"][t]) & (B["SC"][t] > 0)
+            if not el.any():
+                rows.append({"ranking": f"{B['grid'][t]:%Y-%m-%d}", "pairs": 0, "capacity $M/leg": 0.0})
+                continue
+            c = np.where(el, cap_all[t], 0.0)
+            spr = 100 * B["SC"][t] * 365 / lb
+            top = np.argsort(-c)[:3]
+            rows.append({"ranking": f"{B['grid'][t]:%Y-%m-%d}", "pairs": int(el.sum()),
+                         "capacity $M/leg": c.sum() / 1e6, f"capital at {L0:g}x $M": c.sum() / 1e6 * 2 / L0,
+                         "spread %/yr (by capacity)": float((spr[el] * c[el]).sum() / c[el].sum()) if c.sum() > 0
+                         else np.nan, "median spread %/yr": float(np.median(spr[el])),
+                         "top 3 by capacity": ", ".join(f"{B['names'][i]} {100 * c[i] / c.sum():.0f}%" for i in top
+                                                        if c[i] > 0)})
+        R5 = pd.DataFrame(rows)
+        print(f"\n5. how much room there was at each ranking: every pair with a positive spread filled to {fdm:g} day of the "
+              f"thinner venue's traded value{' and the open interest cap' if oip is not None else ''} (no 15%/5% "
+              f"cap); capital = notional per leg x 2 / leverage")
+        print(R5.to_string(index=False))
+        Kb = max(caps)
+        fr = F[(F.lev == L0) & (F["impact Y"] == Y0) & (F["capital $M"] == Kb)]
+        if len(fr):
+            fd = float(fr["fill days"].iloc[0])
+            cp = capf(fd)
+            acc = {}
+            for t in rk:
+                S = fill_snapshot(B, t, Kb * 1e6, L0, a.max_weight, cp[t])
+                for pr, usd in zip(S.get("pair", []), S.get("$M/leg", [])):
+                    acc.setdefault(pr, []).append(usd)
+            A = pd.DataFrame([{"pair": k, "avg $M/leg": sum(v) / len(rk), "held % of rankings": 100 * len(v) / len(rk),
+                               "OI $M now": oi.get(k, np.nan) if oi is not None else np.nan} for k, v in acc.items()])
+            if len(A):
+                A["share of the book's $"] = 100 * A["avg $M/leg"] / A["avg $M/leg"].sum()
+                print(f"\n6. who carried the {Kb:,.2f} $M book over the history: average notional per leg over every "
+                      f"ranking (0 when not held), the 12 largest")
+                print(A.sort_values("avg $M/leg", ascending=False).head(12).to_string(index=False))
     return 0
 
 
