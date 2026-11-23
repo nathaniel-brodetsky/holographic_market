@@ -906,6 +906,20 @@ def margin_weights(a, B: dict) -> np.ndarray | None:
     return np.sqrt(np.maximum(W, 0.0)) if a.weights == "sqrtvol" else np.maximum(W, 0.0)
 
 
+def cap_stats(e: pd.Series) -> dict:
+    """Risk of the equity curve on capital, from daily closes: volatility a year, Sharpe (mean / std x sqrt 365, no
+    risk-free rate taken off), worst day, worst 30 days and the share of calendar months that ended up."""
+    d = e.groupby(e.index.floor("D")).last()
+    r = d.pct_change().dropna()
+    if len(r) < 30 or r.std() <= 0:
+        return {"vol%/yr": np.nan, "sharpe": np.nan, "worst day%": np.nan, "worst 30d%": np.nan, "months up%": np.nan}
+    m = d.groupby(d.index.to_period("M")).last()
+    mr = m.pct_change().dropna()
+    return {"vol%/yr": 100 * r.std() * np.sqrt(365), "sharpe": r.mean() / r.std() * np.sqrt(365),
+            "worst day%": 100 * r.min(), "worst 30d%": 100 * (d / d.shift(30) - 1).min(),
+            "months up%": 100 * (mr > 0).mean() if len(mr) else np.nan}
+
+
 def fill_snapshot(B: dict, t: int, K: float, lev: float, wcap: float, cap: np.ndarray) -> pd.DataFrame:
     """The fill at hour t for a book of K dollars at lev (the replay's rule, at the starting capital; cap = each pair's
     limit in $ at that hour): each pair's notional per leg ($), share of the book, and size in days of the thinner
@@ -988,7 +1002,7 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
                                    a.reentry_h, a.naked_h, a.resize_h, a.band, sp, a.cross, W, a.max_weight, None,
                                    K * 1e6, Y, fill)
                     rows.append({"lev": L, "impact Y": Y, "capital $M": K, "fill days": fd, "cap%/yr": r["cap%/yr"],
-                                 "$M/yr": K * r["cap%/yr"] / 100, "maxDD_cap%": r["maxDD_cap%"],
+                                 "$M/yr": K * r["cap%/yr"] / 100, **cap_stats(r["_eq"]), "maxDD_cap%": r["maxDD_cap%"],
                                  "min_margin%": np.nanmin([r[mgk], r[mlk]]), "liq": len(r["_events"]),
                                  "invested%": r["invested%"], "pairs held": r["pairs_held"],
                                  "fund_cap%/yr": r["fund_cap%/yr"], "costs_cap%/yr": r["costs_cap%/yr"],
@@ -996,7 +1010,8 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
     C = pd.DataFrame(rows).sort_values(["lev", "impact Y", "capital $M", "fill days"])
     if not fill:
         C = C.drop(columns=["fill days"])
-    print("\n1. every run (invested% = average notional / target; pairs held = average over the hours)")
+    print("\n1. every run (invested% = average notional / target; pairs held = average over the hours; vol, Sharpe and "
+          "the worst windows from daily equity on capital, no risk-free rate taken off: idle cash earns nothing here)")
     print(C.to_string(index=False))
     keys = ["lev", "impact Y", "capital $M"]
     ok = C[C.liq == 0]
@@ -2670,6 +2685,15 @@ def cmd_selftest(a) -> int:
     s21, v21, c21 = S21["SIG"][-1, 0], S21["VGd"][-1, 0] / 1e6, S21["CAP"][-1, 0] / 1e6
     oks.append((f"size inputs: daily volatility {100 * s21:.2f}%, traded {v21:,.0f} $M a day, capacity {c21:,.0f} $M "
                 f"(expect 4.87, 2,412, 603)", abs(s21 - 0.0487) < 0.001 and abs(v21 - 2412) < 1 and abs(c21 - 603) < 0.5))
+
+    # 23) risk on capital: days alternate +0.2% and -0.1% (about 0.05% a day, std 0.15%): Sharpe = mean / std x sqrt 365
+    g23 = pd.date_range("2025-01-01", periods=24 * 400, freq="h")
+    dr = np.where(np.arange(400) % 2 == 0, 0.002, -0.001)
+    e23 = pd.Series(np.repeat(np.cumprod(1 + dr), 24), index=g23)
+    c23 = cap_stats(e23)
+    sh = dr[1:].mean() / np.std(dr[1:], ddof=1) * np.sqrt(365)    # the first day has no return
+    oks.append((f"risk on capital: Sharpe {c23['sharpe']:.2f}, worst day {c23['worst day%']:.2f}% (expect {sh:.2f}, -0.10)",
+                abs(c23["sharpe"] - sh) < 1e-6 and abs(c23["worst day%"] + 0.1) < 1e-9))
 
     # 22) the fill snapshot repeats the replay's rule: $4M at 2x, capacity A $1M, B $1M, C $10M -> 1, 1, 2 $M per leg
     S22 = fill_snapshot(dict(B20, THIN=B20["CAP"]), 0, 4e6, 2.0, 0.5, B20["CAP"][0])
