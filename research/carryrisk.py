@@ -23,6 +23,9 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
             USDT twins, for `--lagger hyperliquid --leader binance`
   spread    funding alone, short the lagger / long the leader, over the whole funding history: by pair and year
             (needs no prices, so it reaches further back than `book` where a venue keeps few candles)
+  rotate    funding only, out of sample: every few days hold just the pairs with the best recent spread; gain over
+            holding every pair, after switching costs, chosen on the first half and reported on the second;
+            --lagger htx,hyperliquid ranks the pairs of both venues together
   proxy     Hyperliquid hourly closes before its 1 h candles start, rebuilt from the leader's hourly closes and the
             basis in Hyperliquid's 4 h candles, into <data>/hlx (with a check against the real 1 h closes), so
             `--lagger hlx` replays margin and stress through 2025
@@ -1737,6 +1740,93 @@ def cmd_spread(a) -> int:
     return 0
 
 
+# ── rotate: hold only the pairs whose funding spread has been best lately (funding only, out of sample) ─────────
+def rotate_backtest(D: pd.DataFrame, lookback: int, hold: int, top: float, cost: float, min_cover: float = 0.8) -> dict:
+    """D: daily funding spread per pair (fraction of notional; NaN when the pair is not on both venues). Every `hold`
+    days rank the pairs by their spread over the previous `lookback` days and hold the best `top` share of them (only
+    those with a positive past spread), equal notional, for the next `hold` days. A pair that enters or leaves costs
+    two trades (one per leg) at `cost` on its notional. Returns daily P&L of the selection, of every pair, and of the
+    worst `top` share; turnover; and how well the past ranking predicts the next period (rank correlation)."""
+    n = len(D)
+    sel_d, all_d, bot_d = np.zeros(n), np.zeros(n), np.zeros(n)
+    prev: set = set()
+    turns, ics, held = [], [], []
+    t = lookback
+    while t < n:
+        past, nxt = D.iloc[t - lookback:t], D.iloc[t:t + hold]
+        score = past.sum()[past.notna().mean() >= min_cover]
+        score = score[[c for c in score.index if nxt[c].notna().any()]]
+        if not len(score):
+            t += hold
+            continue
+        k = max(1, int(round(top * len(score))))
+        rk = score.sort_values(ascending=False)
+        sel = [c for c in rk.index[:k] if rk[c] > 0]
+        bot = list(rk.index[-k:])
+        m = len(nxt)
+        if sel:
+            sel_d[t:t + m] = nxt[sel].mean(axis=1).fillna(0.0).to_numpy()
+        all_d[t:t + m] = nxt[list(score.index)].mean(axis=1).fillna(0.0).to_numpy()
+        bot_d[t:t + m] = nxt[bot].mean(axis=1).fillna(0.0).to_numpy()
+        changed = len(set(sel) ^ prev)
+        sel_d[t] -= changed * 2 * cost / max(len(sel), 1)
+        turns.append(changed / max(len(sel), 1))
+        held.append(len(sel))
+        if len(score) >= 5:
+            ics.append(score.rank().corr(nxt[list(score.index)].sum().rank()))
+        prev = set(sel)
+        t += hold
+    idx = D.index[lookback:]
+    return {"sel": pd.Series(sel_d[lookback:], idx), "all": pd.Series(all_d[lookback:], idx),
+            "bot": pd.Series(bot_d[lookback:], idx), "turnover": float(np.mean(turns)) if turns else np.nan,
+            "ic": float(np.nanmean(ics)) if ics else np.nan, "held": float(np.mean(held)) if held else np.nan}
+
+
+def cmd_rotate(a) -> int:
+    _fmt()
+    root = Path(a.data).expanduser()
+    drop = {x.strip().upper() for x in a.exclude.split(",") if x.strip()}
+    lags = [x.strip() for x in a.lagger.split(",") if x.strip()]
+    have = lambda v: {p.name.split("_funding")[0] for p in (root / v).glob("*_funding.csv.gz")}   # noqa: E731
+    parts = []
+    for lag in lags:
+        bases = [x.strip() for x in a.symbols.split(",") if x.strip()] or sorted(have(lag) & have(a.leader))
+        _, D = spread_table(root, lag, a.leader, [b for b in bases if b.upper() not in drop], a.since)
+        parts.append(D.rename(columns=lambda c: f"{lag}:{c}") if len(lags) > 1 else D)
+    D = pd.concat(parts, axis=1).sort_index()
+    if not D.shape[1]:
+        raise SystemExit("no pairs with funding on both venues")
+    cost = a.cost_bp / 1e4
+    split = pd.Timestamp(a.split) if a.split else D.index[0] + (D.index[-1] - D.index[0]) / 2
+    rows = []
+    for lb in (int(x) for x in a.lookbacks_d.split(",")):
+        for hd in (int(x) for x in a.holds_d.split(",")):
+            for tp in (float(x) for x in a.tops.split(",")):
+                r = rotate_backtest(D, lb, hd, tp, cost)
+                s, al, bt = r["sel"], r["all"], r["bot"]
+                h1, h2 = s.index < split, s.index >= split
+                ann = lambda x: 100 * x.mean() * 365 if len(x) else np.nan   # noqa: E731
+                rows.append({"lookback_d": lb, "hold_d": hd, "top": tp, "pairs held": r["held"],
+                             "selected %/yr": ann(s), "all %/yr": ann(al), "worst share %/yr": ann(bt),
+                             "gain %/yr": ann(s) - ann(al), "gain 1st half": ann(s[h1]) - ann(al[h1]),
+                             "gain 2nd half": ann(s[h2]) - ann(al[h2]), "turnover/rebalance": r["turnover"],
+                             "rank corr": r["ic"], "selected worst_30d%": 100 * s.rolling(30).sum().min()})
+    Z = pd.DataFrame(rows)
+    print(f"ROTATE  funding only: short {'/'.join(lags)}, long {a.leader}; {D.shape[1]} pairs, {D.index[0]:%Y-%m-%d} .. "
+          f"{D.index[-1]:%Y-%m-%d}. Every hold_d days hold the best `top` share of the pairs by their spread over the "
+          f"last lookback_d days\n   (past data only), equal notional; switching costs {a.cost_bp:g} bp per side per "
+          f"leg. all = every pair over the same days; worst share = the lowest-ranked `top` share (should be worse).\n"
+          f"   rank corr = how well the past ranking orders the next period (0 = no information). Halves split at "
+          f"{split:%Y-%m-%d}. % of notional per leg; no price gap.")
+    print(Z.to_string(index=False))
+    best = Z.sort_values("gain 1st half", ascending=False).iloc[0]
+    print(f"\n   chosen on the first half: lookback {int(best.lookback_d)} d, hold {int(best.hold_d)} d, top "
+          f"{best.top:g}: gain {best['gain 1st half']:+.2f}%/yr in the first half, {best['gain 2nd half']:+.2f}%/yr in "
+          f"the second (the honest number), {best['pairs held']:.0f} pairs held of {D.shape[1]}")
+    _save(a, f"rotate_{'_'.join(lags)}_{a.leader}", Z.set_index(["lookback_d", "hold_d", "top"]))
+    return 0
+
+
 # ── selftest ───────────────────────────────────────────────────────────────────────────────────────────────────
 def _write_synth(root: Path, base: str, ven: str, grid: pd.DatetimeIndex, px: np.ndarray, rate_8h: float) -> None:
     d = root / ven
@@ -1937,6 +2027,14 @@ def cmd_selftest(a) -> int:
             and abs(pr.loc["2025-01-01 07:00"] - 100.4) < 1e-9 and pr.index[-1] == pd.Timestamp("2025-01-01 07:00"))
     oks.append((f"proxy: basis read at each 4 h close, {pr.loc['2025-01-01 05:00']:.2f} halfway (expect 100.20)", ok12))
 
+    # 13) rotate: one pair pays 10% a year, the other nothing, both for a year: ranking on the past holds the first
+    g13 = pd.date_range("2025-01-01", periods=365, freq="D")
+    D13 = pd.DataFrame({"A": 0.10 / 365, "B": 0.0}, index=g13)
+    r13 = rotate_backtest(D13, 30, 30, 0.5, 0.0)
+    a13, s13 = 100 * r13["all"].mean() * 365, 100 * r13["sel"].mean() * 365
+    oks.append((f"rotate: selected {s13:.2f}%/yr, all {a13:.2f}% (expect 10.00, 5.00)", abs(s13 - 10) < 1e-9
+                and abs(a13 - 5) < 1e-9))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -1948,7 +2046,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("book", "margin", "stress", "exits", "size", "capacity", "universe", "fetch", "spread", "proxy",
-                 "selftest"):
+                 "rotate", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread")
         p.add_argument("--lagger", default="htx", help="venue holding the shorts")
@@ -2007,6 +2105,9 @@ def main() -> int:
                                                              "turnover (0 = all)")
         p.add_argument("--dump", default="", help="universe: folder for the raw API responses")
         p.add_argument("--quote", default="both", choices=["both", "USDT", "USDC"], help="fetch: which Binance perps")
+        p.add_argument("--lookbacks-d", default="30,90,180", help="rotate: days of past spread used to rank")
+        p.add_argument("--holds-d", default="7,30", help="rotate: days between re-rankings")
+        p.add_argument("--tops", default="0.25,0.5", help="rotate: share of the pairs held")
         p.add_argument("--venue", default="binance", choices=["binance", "hyperliquid"], help="fetch: which venue")
         p.add_argument("--hl-top", type=int, default=30, help="universe/fetch: Hyperliquid coins by open interest")
         p.add_argument("--overwrite", action="store_true", help="fetch: replace files already on disk")
@@ -2014,7 +2115,7 @@ def main() -> int:
     if a.out in ("", "none"):
         a.out = ""
     return {"book": cmd_book, "margin": cmd_margin, "stress": cmd_stress, "exits": cmd_exits, "size": cmd_size,
-            "capacity": cmd_capacity, "universe": cmd_universe, "fetch": cmd_fetch, "spread": cmd_spread, "proxy": cmd_proxy,
+            "capacity": cmd_capacity, "universe": cmd_universe, "fetch": cmd_fetch, "spread": cmd_spread, "proxy": cmd_proxy, "rotate": cmd_rotate,
             "selftest": cmd_selftest}[a.cmd](a)
 
 
