@@ -1085,11 +1085,11 @@ def turnover_musd(path: Path, days: int) -> float:
     return float(d.median()) / 1e6 if len(d) else np.nan
 
 
-def capacity_curve(rate_pct: pd.Series, size_musd: pd.Series) -> dict:
+def capacity_curve(rate_pct: pd.Series, size_musd: pd.Series, keep_negative: bool = False) -> dict:
     """rate_pct: expected net % a year on notional per pair; size_musd: notional per leg each pair can hold, $M.
-    A pair with no rate or a rate at or below zero is not held."""
+    A pair with no rate, or (unless keep_negative) a rate at or below zero, is not held."""
     r = rate_pct.reindex(size_musd.index)
-    held = r.notna() & (r > 0) & size_musd.notna() & (size_musd > 0)
+    held = r.notna() & ((r > 0) | keep_negative) & size_musd.notna() & (size_musd > 0)
     n = size_musd.where(held, 0.0)
     usd = n * r.where(held, 0.0) / 100
     tn, tu = float(n.sum()), float(usd.sum())
@@ -1099,7 +1099,7 @@ def capacity_curve(rate_pct: pd.Series, size_musd: pd.Series) -> dict:
 
 
 UNIVERSE_FILES = {"htx": ("universe.csv", "htx"), "binanceusdc": ("universe_usdc.csv", "usdc"),
-                  "hyperliquid": ("universe_hl.csv", "hl")}   # lagger -> file, prefix
+                  "hyperliquid": ("universe_hl.csv", "hl"), "hlx": ("universe_hl.csv", "hl")}   # lagger -> file, prefix
 
 
 def _universe_path(a, lag: str) -> Path | None:
@@ -1112,7 +1112,7 @@ def _universe_path(a, lag: str) -> Path | None:
 
 def cmd_capacity(a) -> int:
     _fmt()
-    B = load_book(a)
+    B, _, info = _apply_rotate(a, load_book(a))
     R = pair_returns(B)
     root = Path(a.data).expanduser()
     g, names, a2 = B["grid"], B["names"], R["a2"]
@@ -1124,13 +1124,14 @@ def cmd_capacity(a) -> int:
         y, yr = m.sum() / 8760, (m & recent).sum() / 8760
         if y < 30 / 365:
             continue
-        rows.append({"pair": b, "net%/yr": 100 * R["net"][:, i].sum() / y,
+        rows.append({"pair": b, "held %": 100 * m.mean(), "net%/yr": 100 * R["net"][:, i].sum() / y,
                      "last365d%/yr": 100 * R["net"][recent, i].sum() / yr if yr > 0.1 else np.nan,
                      f"{lag} $M/day": turnover_musd(root / lag / f"{b}_perp1h.csv.gz", a.vol_days),
                      f"{lead} $M/day": turnover_musd(root / lead / f"{b}_perp1h.csv.gz", a.vol_days)})
     P = pd.DataFrame(rows).set_index("pair")
     rate_col = "net%/yr" if a.rate == "whole" else "last365d%/yr"
     V = P[f"{lag} $M/day"]
+    share = P["held %"] / 100 if info is not None else pd.Series(1.0, index=P.index)
     sizes = {f"{k:g} day of {lag} volume": (f"{k:g}d vol", k * V) for k in (float(x) for x in a.hold_days.split(","))}
     up = _universe_path(a, lag) if lead == "binance" else None
     if up is not None:
@@ -1152,8 +1153,12 @@ def cmd_capacity(a) -> int:
         print(f"   no {UNIVERSE_FILES[lag][0]}: run `universe` first to add open interest"
               f"{' and book depth' if lag == 'htx' else ''}")
     rows, per = [], {}
+    if info is not None:
+        print("   ROTATED: every pair the rotation held counts, losers included; a pair holds its position only for its `held %` of "
+              "the hours, so notional/leg is the average deployed (peaks are higher) and the dollars count held hours "
+              "only.")
     for lab, (short, s) in sizes.items():
-        c = capacity_curve(P[rate_col], s)
+        c = capacity_curve(P[rate_col], s * share, keep_negative=info is not None)
         per[short] = c.pop("_usd")
         n = c.pop("_n")
         days = (n / (0.1 * V)).where(n > 0)
@@ -1270,7 +1275,7 @@ def parse_binance(exinfo: dict, ticks: list, prem: list, finfo: list) -> pd.Data
     return pd.DataFrame(rows)
 
 
-def depth_usd(book: dict, csize: float, bands_bp: list[float]) -> dict:
+def depth_usd(book: dict, csize: float, bands_bp: list[float], pre: str = "htx") -> dict:
     """Dollars resting within each band of the mid, per side. book: {'bids': [[price, contracts], ...], 'asks': ...}."""
     try:
         bids = [(float(x[0]), float(x[1])) for x in book.get("bids", [])]
@@ -1281,10 +1286,10 @@ def depth_usd(book: dict, csize: float, bands_bp: list[float]) -> dict:
         return {}
     bb, ba = max(p for p, _ in bids), min(p for p, _ in asks)
     mid = (bb + ba) / 2
-    out = {"htx_spread_bp": 1e4 * (ba - bb) / mid}
+    out = {f"{pre}_spread_bp": 1e4 * (ba - bb) / mid}
     for b in bands_bp:
-        out[f"htx_bid{b:g}_kusd"] = sum(p * v * csize for p, v in bids if p >= mid * (1 - b / 1e4)) / 1e3
-        out[f"htx_ask{b:g}_kusd"] = sum(p * v * csize for p, v in asks if p <= mid * (1 + b / 1e4)) / 1e3
+        out[f"{pre}_bid{b:g}_kusd"] = sum(p * v * csize for p, v in bids if p >= mid * (1 - b / 1e4)) / 1e3
+        out[f"{pre}_ask{b:g}_kusd"] = sum(p * v * csize for p, v in asks if p <= mid * (1 + b / 1e4)) / 1e3
     return out
 
 
@@ -1435,6 +1440,16 @@ def cmd_universe(a) -> int:
         X["bnb_rate_bp8h"] = X.bnb_rate_bp * 8 / X.bnb_interval_h
         X["hl-bnb bp8h"] = X.hl_rate_bp8h - X.bnb_rate_bp8h
         X["in_data"] = X.base.isin(have("hyperliquid") & have("binance"))
+        if bands:
+            print(f"   Hyperliquid order books for {len(X)} coins ...", flush=True)
+            for i in X.index:
+                lv = (_post(HL_API, {"type": "l2Book", "coin": X.at[i, "hl_coin"]}, fatal=False) or {}).get("levels")
+                if isinstance(lv, list) and len(lv) == 2:
+                    bk = {"bids": [[x.get("px"), x.get("sz")] for x in lv[0]],
+                          "asks": [[x.get("px"), x.get("sz")] for x in lv[1]]}
+                    for k, v in depth_usd(bk, 1.0, bands, "hl").items():
+                        X.at[i, k] = v
+                time.sleep(0.1)
         X = X.sort_values("hl_oi_musd", ascending=False)
         hb = X.base.isin(["BTC", "ETH"])
         hx = U[~U.base.isin(["BTC", "ETH"])]
@@ -1448,7 +1463,8 @@ def cmd_universe(a) -> int:
             print(f"   check: BTC open interest on Hyperliquid ${X.loc[X.base == 'BTC', 'hl_oi_musd'].iloc[0]:,.0f}M "
                   f"(open interest x mark; billions expected)")
         print(X[["base", "in_data", "hl_oi_musd", "hl_turnover_musd", "bnb_oi_musd", "bnb_turnover_musd",
-                 "hl_rate_bp8h", "bnb_rate_bp8h", "hl-bnb bp8h"]].head(50).to_string(index=False))
+                 "hl_rate_bp8h", "bnb_rate_bp8h", "hl-bnb bp8h"] + [c for c in X.columns if c.startswith("hl_bid")
+                                                                    or c == "hl_spread_bp"]].head(50).to_string(index=False))
         print(f"\n   fetch their history (Hyperliquid funding since 2025-01-01 and the latest 5,000 hours of prices; "
               f"the top {a.hl_top} by open interest):\n   python research/carryrisk.py fetch --venue hyperliquid")
     if a.out:
