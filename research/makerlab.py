@@ -8,12 +8,16 @@ it costs to enter a position maker-first instead of crossing the spread.
             horizons, net of the maker fee; for each latency and OFI filter
   entry     building a position: post at the touch, re-peg, cross the spread if not filled within W seconds; cost per
             side against the mid at the start, next to crossing at once (what the carry book pays per trade)
+  impact    how far the mid moves with the net taker flow over windows of minutes to hours, by the flow's size against
+            the day's traded value: the square-root-law coefficient Y that carryrisk --impact needs, and how much of
+            the move is still there later
   selftest  synthetic books with known answers
 
   python research/makerlab.py selftest
   python research/makerlab.py fills --venues binance-futures,hyperliquid --symbols ZEC,NEAR,ENA
   python research/makerlab.py fills --latencies-ms 1,10,50,200 --filters none,-1,-0.5,0 --window-ms 1000
   python research/makerlab.py entry --waits-s 5,30,120,600 --every-min 15
+  python research/makerlab.py impact --symbols ZEC,NEAR,ENA --windows-min 5,15,60,240
 
 Data: the layout tardis_free_days.py writes, <data>/<exchange>/{quotes,trades}/<YYYY-MM-DD>_<SYMBOL>.csv.gz (Tardis
 CSV: quotes = best bid/ask on every change; trades = every trade with the aggressor side; timestamps in microseconds).
@@ -503,6 +507,125 @@ def cmd_entry(a) -> int:
     return 0
 
 
+# ── impact: how far the mid moves with the net taker flow ──────────────────────────────────────────────────────────
+IMPACT_BUCKETS = [0.0, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, np.inf]
+
+
+def flow_windows(E: dict, w_us: int) -> dict:
+    """Back-to-back windows of w_us over the day: net taker flow Q ($, buys minus sells), the mid's return over the
+    window and over the next window of the same length, and the day's traded value ($, scaled to 24 h) and daily
+    volatility (5-minute mid returns x sqrt 288)."""
+    tq = E["kind"] == 0
+    tt, sd, px, am = E["t"][tq], E["f1"][tq], E["f2"][tq], E["f3"][tq]
+    usd = px * am
+    qt, qm, _ = mids(E)
+    if len(qt) < 3 or not len(tt):
+        return {}
+    t0, t1 = int(qt[0]), int(qt[-1])
+    span_h = (t1 - t0) / 3.6e9
+
+    def mid_at(T):
+        return qm[np.clip(np.searchsorted(qt, T, side="right") - 1, 0, len(qm) - 1)]
+    g = np.arange(t0, t1, 300_000_000, dtype=np.int64)
+    lr = np.diff(np.log(mid_at(g)))
+    sig_d = float(np.std(lr, ddof=1) * np.sqrt(288)) if len(lr) > 10 else np.nan
+    V = float(usd.sum() * 24 / max(span_h, 1e-9))
+    st = np.arange(t0, t1 - 2 * w_us + 1, w_us, dtype=np.int64)
+    cs = np.concatenate([[0.0], np.cumsum(sd * usd)])
+    Q = cs[np.searchsorted(tt, st + w_us, side="left")] - cs[np.searchsorted(tt, st, side="left")]
+    m0, m1, m2 = mid_at(st), mid_at(st + w_us), mid_at(st + 2 * w_us)
+    return {"Q": Q, "r": (m1 - m0) / m0, "r_next": (m2 - m1) / m0, "V": V, "sig": sig_d}
+
+
+def fit_y(q_over_v: np.ndarray, move_over_sig: np.ndarray) -> tuple[float, float]:
+    """Y in move = Y x sigma x sqrt(|Q| / V), signed by Q: least squares through the origin, and its standard error."""
+    x = np.sqrt(np.abs(q_over_v))
+    y = np.sign(q_over_v) * move_over_sig
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    sxx = float((x ** 2).sum())
+    if len(x) < 3 or sxx <= 0:
+        return np.nan, np.nan
+    b = float((x * y).sum() / sxx)
+    return b, float(np.sqrt(((y - b * x) ** 2).sum() / (len(x) - 1) / sxx))
+
+
+def cmd_impact(a) -> int:
+    _fmt()
+    files = _files(a)
+    if not files:
+        raise SystemExit("no quotes+trades files: run tardis_free_days.py first")
+    wins = [float(x) for x in a.windows_min.split(",") if x.strip()]
+    print(f"IMPACT  {len(files)} venue-symbol-days; back-to-back windows of {', '.join(f'{w:g}' for w in wins)} min. "
+          f"Q = net taker flow in the window ($, buys - sells), V = the day's traded value ($), sigma = the day's "
+          f"volatility.\n   move = the mid's return over the window in the direction of Q; sqrt law at Y = 1: sigma x "
+          f"sqrt(|Q| / V); Y = move / that (carryrisk --impact). kept % = share of the move still there one more "
+          f"window later.\n   Read with care: the market's net flow is partly informed (it moves with news), and an "
+          f"uninformed order of the same size usually moves the price less; the flows of many traders also offset. A "
+          f"reference for carryrisk's Y, not a measurement of our own orders.", flush=True)
+    rows = []
+    for v, base, day, qp, tp in files:
+        E = load_day(qp, tp, a.clock)
+        if E["n_quotes"] < 1000:
+            continue
+        for w in wins:
+            F = flow_windows(E, int(w * 60e6))
+            if not F or not np.isfinite(F["sig"]) or F["V"] <= 0:
+                continue
+            rows.append(pd.DataFrame({"venue": v, "sym": base, "day": day, "win_min": w, "Q": F["Q"], "V": F["V"],
+                                      "sig": F["sig"], "r": F["r"], "r_next": F["r_next"]}))
+        print(f"   {v} {base} {day}: {E['n_trades']:,} trades", flush=True)
+        del E
+    if not rows:
+        raise SystemExit("nothing to report")
+    Z = pd.concat(rows, ignore_index=True)
+    Z["qv"] = Z.Q / Z.V
+    Z["s"] = np.sign(Z.Q)
+    Z["move_bp"] = 1e4 * Z.s * Z.r
+    Z["next_bp"] = 1e4 * Z.s * Z.r_next
+    Z["law_bp"] = 1e4 * Z.sig * np.sqrt(Z.qv.abs())
+    Z["bucket"] = pd.cut(Z.qv.abs(), IMPACT_BUCKETS, right=False,
+                         labels=["<0.01%", "0.01-0.03%", "0.03-0.1%", "0.1-0.3%", "0.3-1%", "1-3%", ">3%"])
+    D = Z.groupby(["venue", "sym", "day"]).agg(V=("V", "first"), sig=("sig", "first")).reset_index()
+    print("\n1. the market: per venue and symbol, median over the days")
+    print(D.groupby(["venue", "sym"]).agg(days=("day", "nunique"), traded_musd_day=("V", lambda x: x.median() / 1e6),
+                                          daily_vol_pct=("sig", lambda x: 100 * x.median())).reset_index()
+          .to_string(index=False))
+
+    def summ(d):
+        mv, lw = d.move_bp.mean(), d.law_bp.mean()
+        se = d.move_bp.std(ddof=1) / np.sqrt(len(d)) if len(d) > 2 else np.nan
+        return pd.Series({"n": len(d), "|Q|/V med %": 100 * d.qv.abs().median(), "move bp": mv, "+-": se,
+                          "sqrt law Y=1 bp": lw, "Y": mv / lw if lw > 0 else np.nan,
+                          "Y +-": se / lw if lw > 0 else np.nan,
+                          "kept %": 100 * (mv + d.next_bp.mean()) / mv if abs(mv) > 2 * (se if se == se else 0) and
+                          abs(mv) > 1e-9 else np.nan})
+    B = Z.groupby(["venue", "win_min", "bucket"], observed=True).apply(summ, include_groups=False).reset_index()
+    print("\n2. by size of the net flow, all symbols and days pooled: how far the mid moved with it (+- = one standard "
+          "error; kept % only where the move is more than two of them)")
+    print(B.to_string(index=False))
+    Fz = Z.groupby(["venue", "sym", "win_min"]).apply(
+        lambda d: pd.Series({"n": len(d), "Y fit": fit_y(d.qv.to_numpy(), (d.r / d.sig).to_numpy())[0]}),
+        include_groups=False).reset_index()
+    P = Fz.pivot_table(index=["venue", "sym"], columns="win_min", values="Y fit")
+    P.columns = [f"Y {c:g} min" for c in P.columns]
+    print("\n3. Y fitted per symbol (least squares through zero, every window), by window length")
+    print(P.to_string())
+    pooled = Z.groupby(["venue", "win_min"]).apply(
+        lambda d: fit_y(d.qv.to_numpy(), (d.r / d.sig).to_numpy()), include_groups=False)
+    print("\n4. pooled Y by venue and window, +- one standard error (every symbol and day together)")
+    for (v, w), (y, e) in pooled.items():
+        print(f"   {v:>16} {w:>5g} min: Y {y:5.2f} +- {e:.2f}")
+    print("   carryrisk positions at $0.25-5M of capital are about 0.5-10% of a day's Hyperliquid volume per pair, worked "
+          "over hours: read the 60-240 min rows at 0.3-3%.")
+    if a.out:
+        out = Path(a.out).expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        B.to_csv(out / "makerlab_impact.csv", index=False)
+        P.to_csv(out / "makerlab_impact_fit.csv")
+    return 0
+
+
 # ── selftest ────────────────────────────────────────────────────────────────────────────────────────────────────
 def _synth(events: list[tuple]) -> dict:
     """events: ('q', t_us, bid, bidsz, ask, asksz) or ('t', t_us, side, px, sz)."""
@@ -569,6 +692,22 @@ def cmd_selftest(a) -> int:
     oks.append((f"queue imbalance {i7[0]:+.2f}, at the next trade {i7[1]:+.2f} (expect +0.50, +0.50)",
                 abs(i7[0] - 0.5) < 1e-12 and abs(i7[1] - 0.5) < 1e-12))
 
+    # 8) flow windows of 60 s: buy $200 and sell $50 while the mid goes 100 -> 101 (+1%, then back to 100.5 in the next
+    #    window, -0.5% of the start); the second window has a $101 buy and the mid falls 101 -> 100.5
+    ev = [("q", 0, 99.95, 1.0, 100.05, 1.0), ("t", 10 * S, 1.0, 100.0, 2.0), ("t", 20 * S, -1.0, 100.0, 0.5),
+          ("q", 30 * S, 100.95, 1.0, 101.05, 1.0), ("t", 70 * S, 1.0, 101.0, 1.0), ("q", 90 * S, 100.45, 1.0, 100.55, 1.0),
+          ("q", 200 * S, 100.45, 1.0, 100.55, 1.0)]
+    F8 = flow_windows(_synth(ev), 60 * S)
+    ok8 = (len(F8["Q"]) == 2 and abs(F8["Q"][0] - 150) < 1e-9 and abs(F8["Q"][1] - 101) < 1e-9
+           and abs(F8["r"][0] - 0.01) < 1e-12 and abs(F8["r_next"][0] + 0.005) < 1e-12)
+    oks.append((f"flow windows: Q {F8['Q'].round(2).tolist()}, move {100 * F8['r'][0]:+.2f}%, next {100 * F8['r_next'][0]:+.2f}% "
+                f"(expect [150, 101], +1.00%, -0.50%)", ok8))
+
+    # 9) the fit recovers Y = 0.3 from moves that follow the square-root law exactly, buys and sells
+    qv9 = np.array([1e-4, -4e-4, 1e-3, -9e-3, 2.5e-2])
+    y9 = fit_y(qv9, 0.3 * np.sign(qv9) * np.sqrt(np.abs(qv9)))[0]
+    oks.append((f"square-root fit: Y {y9:.3f} (expect 0.300)", abs(y9 - 0.3) < 1e-12))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -578,7 +717,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("fills", "entry", "selftest"):
+    for name in ("fills", "entry", "impact", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/tardis")
         p.add_argument("--venues", default="binance-futures,hyperliquid")
@@ -601,11 +740,12 @@ def main() -> int:
         p.add_argument("--waits-s", default="5,30,120,600", help="entry: seconds to wait before crossing")
         p.add_argument("--every-min", type=float, default=15.0, help="entry: minutes between starts")
         p.add_argument("--latency-ms", type=float, default=50.0, help="entry: order latency")
+        p.add_argument("--windows-min", default="5,15,60,240", help="impact: window lengths, minutes")
         p.add_argument("--out", default="~/hma_data/makerlab")
     a = ap.parse_args()
     if a.out in ("", "none"):
         a.out = ""
-    return {"fills": cmd_fills, "entry": cmd_entry, "selftest": cmd_selftest}[a.cmd](a)
+    return {"fills": cmd_fills, "entry": cmd_entry, "impact": cmd_impact, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
