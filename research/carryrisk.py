@@ -23,6 +23,9 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
             USDT twins, for `--lagger hyperliquid --leader binance`
   spread    funding alone, short the lagger / long the leader, over the whole funding history: by pair and year
             (needs no prices, so it reaches further back than `book` where a venue keeps few candles)
+  proxy     Hyperliquid hourly closes before its 1 h candles start, rebuilt from the leader's hourly closes and the
+            basis in Hyperliquid's 4 h candles, into <data>/hlx (with a check against the real 1 h closes), so
+            `--lagger hlx` replays margin and stress through 2025
   selftest  synthetic data with known answers
 
   python research/carryrisk.py selftest
@@ -86,18 +89,19 @@ def _paid(f: pd.Series, grid: pd.DatetimeIndex) -> np.ndarray:
     return out
 
 
-def _bases(root: Path, lagger: str, leader: str, symbols: str) -> list[str]:
+def _bases(root: Path, lagger: str, leader: str, symbols: str, exclude: str = "") -> list[str]:
+    drop = {x.strip().upper() for x in exclude.split(",") if x.strip()}
     if symbols:
-        return [x.strip() for x in symbols.split(",") if x.strip()]
+        return [x.strip() for x in symbols.split(",") if x.strip() and x.strip().upper() not in drop]
     have = lambda v: {p.name.split("_perp1h")[0] for p in (root / v).glob("*_perp1h.csv.gz")}   # noqa: E731
-    return sorted(have(lagger) & have(leader))
+    return sorted((have(lagger) & have(leader)) - drop)
 
 
 def load_book(a) -> dict:
     """Arrays [hours, pairs]: closes on both venues (gaps up to 2 h filled), funding paid per bar (bp), and whether both
     legs have a real print in the bar."""
     root = Path(a.data).expanduser()
-    bases = _bases(root, a.lagger, a.leader, a.symbols)
+    bases = _bases(root, a.lagger, a.leader, a.symbols, getattr(a, "exclude", ""))
     raw = {}
     for b in bases:
         pG = _read(root / a.lagger / f"{b}_perp1h.csv.gz", "close")
@@ -249,8 +253,9 @@ def cmd_book(a) -> int:
 
     def avg_corr(x):
         c = x.corr(min_periods=20).to_numpy()
-        iu = np.triu_indices_from(c, 1)
-        return float(np.nanmean(c[iu]))
+        v = c[np.triu_indices_from(c, 1)]
+        v = v[np.isfinite(v)]
+        return float(v.mean()) if len(v) else np.nan
     print("\n4. do pairs lose together? average pairwise correlation of daily pair P&L")
     print(f"   all days {avg_corr(dn):.2f}; worst 5% of book days {avg_corr(dn[bad]):.2f}; "
           f"share of pairs losing on the worst 5% book days {100 * float((dn[bad] < 0).sum(axis=1).div(dn[bad].notna().sum(axis=1)).mean()):.0f}%")
@@ -1488,9 +1493,12 @@ def cmd_fetch(a) -> int:
     bases = asked or list(H.base.head(a.hl_top))
     hl = H.set_index("base")
     d = root / "hyperliquid"
+    todo = [b for b in bases if a.overwrite or not ((d / f"{b}_perp1h.csv.gz").exists() and
+                                                   (d / f"{b}_funding.csv.gz").exists())]
     print(f"FETCH  Hyperliquid perps: funding since {pd.Timestamp(since, unit='ms'):%Y-%m-%d}, the latest 5,000 hourly "
-          f"candles; {len(bases)} coins -> {d}, Binance USDT twins -> {root / 'binance'} (from 2023-01-01). About "
-          f"{len(bases) * (2.5 * (now - since) / HOUR / 500 + 6) / 60:.0f} min at the API's request budget.", flush=True)
+          f"and 4 h candles; {len(bases)} coins ({len(todo)} not on disk) -> {d}, Binance USDT twins -> "
+          f"{root / 'binance'} (from 2023-01-01). About {(len(todo) * (2.5 * (now - since) / HOUR / 500 + 6) + 6 * len(bases)) / 60:.0f}"
+          f" min at the API's request budget.", flush=True)
     for b in bases:
         if b not in hl.index:
             print(f"   {b:<8} hyperliquid: not listed with a Binance USDT twin")
@@ -1518,7 +1526,84 @@ def cmd_fetch(a) -> int:
             F = pd.DataFrame([(int(x["time"]), float(x["fundingRate"])) for x in fr], columns=["ts", "rate"])
             _write_pair(fp, ff, hl_kline_frame(c, mult), F.drop_duplicates("ts").sort_values("ts"),
                         f"{b:<8} hyperliquid: {coin}")
+        f4 = d / f"{b}_perp4h.csv.gz"
+        if not f4.exists() or a.overwrite:
+            c4 = _post(HL_API, {"type": "candleSnapshot", "req": {"coin": coin, "interval": "4h",
+                                                                  "startTime": now - 5000 * 4 * HOUR, "endTime": now}},
+                       fatal=False) or []
+            time.sleep(5.5)
+            K4 = hl_kline_frame(c4, mult)
+            if len(K4):
+                K4.to_csv(f4, index=False)
+                print(f"   {b:<8} hyperliquid 4h: {len(K4):,} candles from "
+                      f"{pd.Timestamp(int(K4.ts.iloc[0]), unit='ms'):%Y-%m-%d}", flush=True)
         binance_one(b, "USDT", int(pd.Timestamp("2023-01-01").value // 1_000_000))
+    return 0
+
+
+# ── proxy: Hyperliquid hourly prices before its 1 h candles start ───────────────────────────────────────────────
+def proxy_prices(b1: pd.Series, h4: pd.Series) -> pd.Series:
+    """b1: leader hourly closes indexed by candle open hour; h4: Hyperliquid 4 h closes indexed by candle open time.
+    Returns Hyperliquid hourly closes rebuilt as b1 x (Hyperliquid / leader) basis, the basis read at every 4 h close
+    and interpolated in time in between (a 4 h candle opened at t closes with the 1 h candle opened at t + 3 h)."""
+    at = h4.index + pd.Timedelta(hours=3)
+    ratio = pd.Series(h4.to_numpy(), index=at) / b1.reindex(at).to_numpy()
+    ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+    if len(ratio) < 2:
+        return pd.Series(dtype=float)
+    idx = b1.index[(b1.index >= ratio.index[0]) & (b1.index <= ratio.index[-1])]
+    r = ratio.reindex(ratio.index.union(idx)).interpolate(method="time").reindex(idx)
+    return (b1.reindex(idx) * r).dropna()
+
+
+def cmd_proxy(a) -> int:
+    _fmt()
+    root = Path(a.data).expanduser()
+    src, lead, out = root / "hyperliquid", root / a.leader, root / "hlx"
+    drop = {x.strip().upper() for x in a.exclude.split(",") if x.strip()}
+    bases = [x.strip() for x in a.symbols.split(",") if x.strip()] or sorted(
+        p.name.split("_perp4h")[0] for p in src.glob("*_perp4h.csv.gz"))
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"PROXY  Hyperliquid hourly closes before its 1 h candles start = {a.leader} hourly close x the Hyperliquid/"
+          f"{a.leader} basis from 4 h candles (interpolated); real 1 h closes from their start. -> {out}\n   check on the "
+          f"months with real 1 h closes: the same rebuild from 4 h candles only, against the real close (bp): the "
+          f"basis moves inside 4 h that a replay before that date cannot see")
+    rows = []
+    for b in bases:
+        if b.upper() in drop:
+            continue
+        h1, h4 = _read(src / f"{b}_perp1h.csv.gz", "close"), _read(src / f"{b}_perp4h.csv.gz", "close")
+        v4 = _read(src / f"{b}_perp4h.csv.gz", "vol")
+        b1 = _read(lead / f"{b}_perp1h.csv.gz", "close")
+        if not len(h4) or not len(b1):
+            continue
+        b1 = b1.groupby(b1.index.floor("h")).last()
+        px = proxy_prices(b1, h4)
+        if not len(px):
+            continue
+        err = pd.Series(dtype=float)
+        if len(h1):
+            ov = px.index.intersection(h1.index)
+            err = 1e4 * (px.reindex(ov) / h1.reindex(ov) - 1)
+            px = pd.concat([px[px.index < h1.index[0]], h1])
+        vol = (v4.reindex(px.index, method="ffill") / 4).fillna(0.0) if len(v4) else pd.Series(0.0, index=px.index)
+        if len(h1):
+            v1 = _read(src / f"{b}_perp1h.csv.gz", "vol")
+            vol.loc[v1.index.intersection(vol.index)] = v1.reindex(v1.index.intersection(vol.index))
+        ts = (px.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1)
+        pd.DataFrame({"ts": ts, "close": px.to_numpy(), "vol": vol.reindex(px.index).to_numpy()}).to_csv(
+            out / f"{b}_perp1h.csv.gz", index=False)
+        fsrc = src / f"{b}_funding.csv.gz"
+        if fsrc.exists():
+            (out / f"{b}_funding.csv.gz").write_bytes(fsrc.read_bytes())
+        rows.append({"coin": b, "rebuilt from": f"{px.index[0]:%Y-%m-%d}",
+                     "real 1h from": f"{h1.index[0]:%Y-%m-%d}" if len(h1) else "-",
+                     "check: median |error| bp": err.abs().median() if len(err) else np.nan,
+                     "p99 |error| bp": err.abs().quantile(0.99) if len(err) else np.nan,
+                     "max |error| bp": err.abs().max() if len(err) else np.nan})
+    R = pd.DataFrame(rows).set_index("coin") if rows else pd.DataFrame()
+    print(R.to_string() if len(R) else "   nothing to rebuild: run `fetch --venue hyperliquid` first")
+    print(f"\n   run the lab on it: --lagger hlx --leader {a.leader}")
     return 0
 
 
@@ -1631,7 +1716,9 @@ def cmd_spread(a) -> int:
     _fmt()
     root = Path(a.data).expanduser()
     have = lambda v: {p.name.split("_funding")[0] for p in (root / v).glob("*_funding.csv.gz")}   # noqa: E731
+    drop = {x.strip().upper() for x in a.exclude.split(",") if x.strip()}
     bases = [x.strip() for x in a.symbols.split(",") if x.strip()] or sorted(have(a.lagger) & have(a.leader))
+    bases = [b for b in bases if b.upper() not in drop]
     P, D = spread_table(root, a.lagger, a.leader, bases, a.since)
     if not len(P):
         raise SystemExit(f"no funding files on both {a.lagger} and {a.leader} under {root}")
@@ -1841,6 +1928,15 @@ def cmd_selftest(a) -> int:
                 f"{rf['costs_cap%/yr']:.2f} = {sm:.2f}%/yr vs log growth {lg:.2f} (expect equal; funding near 10.9)",
                 abs(sm - lg) < 0.05 and abs(rf["price_cap%/yr"]) < 1e-9 and 10.0 < rf["fund_cap%/yr"] < 11.0))
 
+    # 12) proxy: Hyperliquid = leader x a basis that moves from 1.000 to 1.004 over 4 h; rebuilt halfway = 1.002
+    g12 = pd.date_range("2025-01-01", periods=48, freq="h")
+    b1 = pd.Series(100.0, index=g12)
+    h4 = pd.Series([100.0, 100.4], index=pd.DatetimeIndex(["2025-01-01 00:00", "2025-01-01 04:00"]))
+    pr = proxy_prices(b1, h4)
+    ok12 = (abs(pr.loc["2025-01-01 03:00"] - 100.0) < 1e-9 and abs(pr.loc["2025-01-01 05:00"] - 100.2) < 1e-9
+            and abs(pr.loc["2025-01-01 07:00"] - 100.4) < 1e-9 and pr.index[-1] == pd.Timestamp("2025-01-01 07:00"))
+    oks.append((f"proxy: basis read at each 4 h close, {pr.loc['2025-01-01 05:00']:.2f} halfway (expect 100.20)", ok12))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -1851,12 +1947,14 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("book", "margin", "stress", "exits", "size", "capacity", "universe", "fetch", "spread", "selftest"):
+    for name in ("book", "margin", "stress", "exits", "size", "capacity", "universe", "fetch", "spread", "proxy",
+                 "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread")
         p.add_argument("--lagger", default="htx", help="venue holding the shorts")
         p.add_argument("--leader", default="binance", help="venue holding the longs")
         p.add_argument("--symbols", default="", help="base assets; default: every one with files on both venues")
+        p.add_argument("--exclude", default="", help="base assets to leave out, e.g. HYPE,BTC")
         p.add_argument("--since", default="")
         p.add_argument("--until", default="")
         p.add_argument("--out", default="~/hma_data/carryrisk", help="where the tables are saved as csv ('' = no)")
@@ -1916,7 +2014,7 @@ def main() -> int:
     if a.out in ("", "none"):
         a.out = ""
     return {"book": cmd_book, "margin": cmd_margin, "stress": cmd_stress, "exits": cmd_exits, "size": cmd_size,
-            "capacity": cmd_capacity, "universe": cmd_universe, "fetch": cmd_fetch, "spread": cmd_spread,
+            "capacity": cmd_capacity, "universe": cmd_universe, "fetch": cmd_fetch, "spread": cmd_spread, "proxy": cmd_proxy,
             "selftest": cmd_selftest}[a.cmd](a)
 
 
