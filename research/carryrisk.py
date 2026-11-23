@@ -24,6 +24,9 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
   spread    funding alone, short the lagger / long the leader, over the whole funding history: by pair and year
             (needs no prices, so it reaches further back than `book` where a venue keeps few candles)
   book/margin --rotate 90,7,0.25: the same rotation inside the price book (gap, costs, margin, liquidations)
+  margin --capital-musd 0.5,1,5,20: the book at each dollar size, every trade paying a square-root impact on its own
+            venue (--impact Y); --weights fill fills the pairs best first up to a share of their traded value
+            (--fill-days), so a small book holds only the best pairs and a big one goes down the ranking
   rotate    funding only, out of sample: every few days hold just the pairs with the best recent spread; gain over
             holding every pair, after switching costs, chosen on the first half and reported on the second;
             --lagger htx,hyperliquid ranks the pairs of both venues together
@@ -37,6 +40,7 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
   python research/carryrisk.py margin                       # --lev 2,3,5,8 --rebalance-h 8,24,168 --delay-h 2,12
   python research/carryrisk.py margin --wick-pct 3          # same, with a 3% adverse wick inside every hour
   python research/carryrisk.py margin --naked-h 0           # the unhedged leg closed at the same hourly close
+  python research/carryrisk.py margin --lagger hlx --rotate 30,14,1 --weights fill --capital-musd 0.5,2,10,50
   python research/carryrisk.py stress --lev 2,3,5
   python research/carryrisk.py exits --cost-bp 3
   python research/carryrisk.py size --horizons-h 8,24,72
@@ -116,8 +120,10 @@ def load_book(a) -> dict:
         pL = pL.groupby(pL.index.floor("h")).last()
         vG = _read(root / a.lagger / f"{b}_perp1h.csv.gz", "vol")
         vG = (vG.groupby(vG.index.floor("h")).sum() * pG).dropna() if len(vG) else pd.Series(dtype=float)
+        vL = _read(root / a.leader / f"{b}_perp1h.csv.gz", "vol")
+        vL = (vL.groupby(vL.index.floor("h")).sum() * pL).dropna() if len(vL) else pd.Series(dtype=float)
         raw[b] = (pG, pL, _read(root / a.lagger / f"{b}_funding.csv.gz", "rate"),
-                  _read(root / a.leader / f"{b}_funding.csv.gz", "rate"), vG)
+                  _read(root / a.leader / f"{b}_funding.csv.gz", "rate"), vG, vL)
     if not raw:
         raise SystemExit(f"no pairs {a.lagger}/{a.leader} under {root}: run fundspread.py download first")
     lo = min(max(v[0].index.min(), v[1].index.min()) for v in raw.values())
@@ -130,11 +136,13 @@ def load_book(a) -> dict:
     T, n = len(grid), len(raw)
     PG, PL, payG, payL = (np.full((T, n), np.nan), np.full((T, n), np.nan), np.zeros((T, n)), np.zeros((T, n)))
     VG = np.zeros((T, n))
+    VL = np.zeros((T, n))
     act = np.zeros((T, n), bool)
     names = list(raw)
     for i, b in enumerate(names):
-        pG, pL, fG, fL, vG = raw[b]
+        pG, pL, fG, fL, vG, vL = raw[b]
         VG[:, i] = vG.reindex(grid).fillna(0.0).to_numpy() if len(vG) else 0.0
+        VL[:, i] = vL.reindex(grid).fillna(0.0).to_numpy() if len(vL) else 0.0
         g, l_ = pG.reindex(grid), pL.reindex(grid)
         act[:, i] = g.notna().to_numpy() & l_.notna().to_numpy()
         PG[:, i] = g.ffill(limit=2).to_numpy()
@@ -143,7 +151,7 @@ def load_book(a) -> dict:
         payL[:, i] = _paid(fL, grid)
     act &= np.isfinite(PG) & np.isfinite(PL)
     return {"grid": grid, "names": names, "PG": PG, "PL": PL, "payG": payG, "payL": payL, "act": act, "VG": VG,
-            "lagger": a.lagger, "leader": a.leader}
+            "VL": VL, "lagger": a.lagger, "leader": a.leader}
 
 
 def pair_returns(B: dict) -> dict:
@@ -246,6 +254,44 @@ def rotation_mask(B: dict, R: dict, lookback_d: int, hold_d: int, top: float, mi
     return mask, first, held
 
 
+def rotation_scores(B: dict, R: dict, lookback_d: int, hold_d: int) -> np.ndarray:
+    """Each pair's funding spread over the previous lookback_d days, read at every ranking hour (the schedule of
+    rotation_mask) and kept until the next ranking: the order in which `--weights fill` fills the book. -inf before the
+    first ranking."""
+    T, n = B["act"].shape
+    LB, HD = 24 * lookback_d, 24 * hold_d
+    cf = np.vstack([np.zeros((1, n)), np.cumsum(R["fund"], axis=0)])
+    SC = np.full((T, n), -np.inf)
+    for t in range(LB, T, HD):
+        SC[t:t + HD] = cf[t] - cf[t - LB]
+    return SC
+
+
+def size_inputs(B: dict, cap_days: float, win_h: int = 720) -> dict:
+    """Past-only inputs for trading at a dollar size, [hours, pairs]: daily volatility of the pair (std of the lagger's
+    hourly returns over the previous win_h hours x sqrt 24; where unknown, that hour's median over the pairs), the
+    average daily traded value on each venue over the previous win_h hours ($), and the capacity of a pair: cap_days
+    of the thinner venue's daily traded value ($ of notional per leg; 0 = no volume data, not held by the fill)."""
+    T, n = B["act"].shape
+    R = pair_returns(B)
+    rG = pd.DataFrame(np.where(R["a2"], R["rG"], np.nan))
+    sig = (rG.rolling(win_h, min_periods=win_h // 3).std().shift(1) * np.sqrt(24)).to_numpy()
+    med = pd.DataFrame(sig).median(axis=1, skipna=True)            # NaN where no pair has a value yet
+    med = med.ffill().fillna(0.04).to_numpy()
+    sig = np.where(np.isfinite(sig), sig, med[:, None])
+
+    def daily(V):
+        cs = np.vstack([np.zeros((1, n)), np.cumsum(np.nan_to_num(V), axis=0)])
+        idx = np.arange(T)
+        span = np.minimum(idx, win_h)
+        out = (cs[idx] - cs[idx - span]) / np.maximum(span, 1)[:, None] * 24
+        out[span < 24] = 0.0
+        return out
+    VGd, VLd = daily(B["VG"]), daily(B.get("VL", np.zeros((T, n))))
+    thin = np.where(VLd > 0, np.minimum(VGd, VLd), VGd)
+    return {"SIG": sig, "VGd": VGd, "VLd": VLd, "THIN": thin, "CAP": cap_days * thin}
+
+
 def _apply_rotate(a, B: dict):
     """--rotate LOOKBACK_D,HOLD_D,TOP: the rotated book and the every-pair book over the same hours (or None)."""
     if not getattr(a, "rotate", ""):
@@ -253,9 +299,11 @@ def _apply_rotate(a, B: dict):
     v = a.rotate.split(",")
     lb, hd, tp = int(v[0]), int(v[1]), float(v[2])
     kp = float(v[3]) if len(v) > 3 else 0.0
-    mask, first, held = rotation_mask(B, pair_returns(B), lb, hd, tp, keep=kp)
+    R0 = pair_returns(B)
+    mask, first, held = rotation_mask(B, R0, lb, hd, tp, keep=kp)
     if first >= len(B["grid"]):
         raise SystemExit("rotate: not enough history for the lookback")
+    B = dict(B, SC=rotation_scores(B, R0, lb, hd))
     cut = {k: (v[first:] if isinstance(v, np.ndarray) else v) for k, v in B.items()}
     cut["grid"] = B["grid"][first:]
     rot = dict(cut, act=cut["act"] & mask[first:])
@@ -356,8 +404,21 @@ def cmd_book(a) -> int:
 
 # ── margin: venue-account replay ──────────────────────────────────────────────────────────────────────────────────
 @njit(cache=True)
+def _tcost(cost, Y, K, sig, vol, x):
+    """One trade of x (notional, in units of the starting capital): the fixed cost per side plus the square-root
+    impact Y x daily volatility x sqrt(trade $ / daily traded value $) of a book of K dollars (K = 0: no impact).
+    Returns (cost, of which impact), in units of the starting capital."""
+    if x <= 0.0:
+        return 0.0, 0.0
+    imp = 0.0
+    if Y > 0.0 and K > 0.0 and vol > 0.0 and sig == sig:
+        imp = Y * sig * np.sqrt(K * x / vol)
+    return (cost + imp) * x, imp * x
+
+
+@njit(cache=True)
 def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band, split,
-            cross, W, wcap, LEV):
+            cross, W, wcap, LEV, K, Y, SIG, VGd, VLd, CAP, SC, fill):
     """Hour-by-hour replay of the static book on two cross-margin accounts (lagger G: shorts, leader L: longs).
     Every R hours equity is moved so the lagger holds `split` of it and the leader the rest (no trading); a transfer leaves at once and arrives D hours
     later. Positions are reset to lev x equity/2 per venue, equal notional per trading pair, every RZ hours, or sooner
@@ -368,6 +429,10 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
     caps one pair's share of the book (what a capped pair cannot take is spread over the others, or left uninvested).
     cross = 1: both legs sit in one margin account (a prime broker or a unified account margining both venues): no
     transfers, and the book is liquidated only when the pooled equity falls below maintenance on both legs.
+    K: the starting capital in dollars; with Y > 0 every trade also pays the square-root impact on its own venue
+    (SIG daily volatility, VGd / VLd daily traded value in $). fill = 1: at a reset the pairs are filled best first by
+    SC, each up to wcap of the target notional and CAP dollars, until the target is used (what no pair can take stays
+    in cash).
     A liquidated account loses its positions and fee x notional (its equity cannot go below zero); the other venue's
     legs are closed naked_h hours later (0 = at the same close, 1 = at the next one). Then equity is evened out and the
     book reopens once the transfer has arrived and reentry_h hours have passed."""
@@ -400,6 +465,10 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
     fsum = 0.0                                                # funding, price P&L and trading costs, each over the
     psum = 0.0                                                # equity at the start of the hour, summed over hours
     csum = 0.0
+    isum = 0.0                                                # of which square-root impact
+    inv_acc = 0.0                                             # notional / target, and pairs held, summed over hours
+    np_acc = 0.0
+    nh = 0
     naked = 0
     naked_t = 0
     flat_t = -1
@@ -445,16 +514,18 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
         if naked > 0 and t >= naked_t:                        # close the legs the liquidation left unhedged
             for i in range(n):
                 if naked == 1 and uL[i] != 0.0:
-                    c = cost * abs(uL[i]) * lastL[i]
+                    c, ci = _tcost(cost, Y, K, SIG[t, i], VLd[t, i], abs(uL[i]) * lastL[i])
                     EL -= c
                     paid += c
                     csum += c * inv0
+                    isum += ci * inv0
                     uL[i] = 0.0
                 if naked == 2 and uG[i] != 0.0:
-                    c = cost * abs(uG[i]) * lastG[i]
+                    c, ci = _tcost(cost, Y, K, SIG[t, i], VGd[t, i], abs(uG[i]) * lastG[i])
                     EG -= c
                     paid += c
                     csum += c * inv0
+                    isum += ci * inv0
                     uG[i] = 0.0
             naked = 0
             half = (EG + EL + pG + pL) * split                # move money to the liquidated venue at once
@@ -476,11 +547,13 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
             flat_t = t
         for i in range(n):                                    # a pair that stopped printing: close both legs
             if (uG[i] != 0.0 or uL[i] != 0.0) and not act[t, i]:
-                c = cost * (abs(uG[i]) * lastG[i] + abs(uL[i]) * lastL[i])
-                EG -= cost * abs(uG[i]) * lastG[i]
-                EL -= cost * abs(uL[i]) * lastL[i]
-                paid += c
-                csum += c * inv0
+                cg, cig = _tcost(cost, Y, K, SIG[t, i], VGd[t, i], abs(uG[i]) * lastG[i])
+                cl, cil = _tcost(cost, Y, K, SIG[t, i], VLd[t, i], abs(uL[i]) * lastL[i])
+                EG -= cg
+                EL -= cl
+                paid += cg + cl
+                csum += (cg + cl) * inv0
+                isum += (cig + cil) * inv0
                 uG[i] = 0.0
                 uL[i] = 0.0
         NG = 0.0
@@ -556,16 +629,18 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
         if naked > 0 and naked_h == 0:                        # close the unhedged legs at this same close
             for i in range(n):
                 if naked == 1 and uL[i] != 0.0:
-                    c = cost * abs(uL[i]) * lastL[i]
+                    c, ci = _tcost(cost, Y, K, SIG[t, i], VLd[t, i], abs(uL[i]) * lastL[i])
                     EL -= c
                     paid += c
                     csum += c * inv0
+                    isum += ci * inv0
                     uL[i] = 0.0
                 if naked == 2 and uG[i] != 0.0:
-                    c = cost * abs(uG[i]) * lastG[i]
+                    c, ci = _tcost(cost, Y, K, SIG[t, i], VGd[t, i], abs(uG[i]) * lastG[i])
                     EG -= c
                     paid += c
                     csum += c * inv0
+                    isum += ci * inv0
                     uG[i] = 0.0
             naked = 0
             half = (EG + EL + pG + pL) * split
@@ -624,15 +699,37 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
             k = 0
             sw = 0.0
             for i in range(n):
-                if act[t, i] and W[t, i] > 0.0:
+                if act[t, i] and W[t, i] > 0.0 and (fill == 0 or SC[t, i] > 0.0):
                     k += 1
                     sw += W[t, i]
-            if k > 0:
-                wn = np.zeros(n)
+            wn = np.zeros(n)
+            if k > 0 and fill == 1:                           # best first, each up to wcap and its capacity
+                nusd = K * LEV[t] * tot / 2.0
+                rem = 1.0
+                order = np.argsort(-SC[t])
+                for j in range(n):
+                    i = order[j]
+                    if rem <= 1e-12:
+                        break
+                    if not (act[t, i] and W[t, i] > 0.0 and SC[t, i] > 0.0):
+                        continue
+                    s = rem
+                    if wcap > 0.0 and s > wcap:
+                        s = wcap
+                    if nusd > 0.0:
+                        s = min(s, max(CAP[t, i], 0.0) / nusd)
+                    wn[i] = s
+                    rem -= s
+                k = 0
+                for i in range(n):
+                    if wn[i] > 0.0:
+                        k += 1
+            elif k > 0:
                 for i in range(n):
                     if act[t, i] and W[t, i] > 0.0:
                         wn[i] = W[t, i] / sw
-                if wcap > 0.0:
+            if k > 0:
+                if wcap > 0.0 and fill == 0:
                     for _ in range(60):
                         exc = 0.0
                         free = 0.0
@@ -651,16 +748,18 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                     tgtG = -LEV[t] * tot / 2.0 * wn[i] / lastG[i] if wn[i] > 0.0 else 0.0
                     tgtL = LEV[t] * tot / 2.0 * wn[i] / lastL[i] if wn[i] > 0.0 else 0.0
                     if act[t, i] or uG[i] != 0.0:
-                        c = cost * abs(tgtG - uG[i]) * lastG[i]
+                        c, ci = _tcost(cost, Y, K, SIG[t, i], VGd[t, i], abs(tgtG - uG[i]) * lastG[i])
                         EG -= c
                         paid += c
                         csum += c * inv0
+                        isum += ci * inv0
                         uG[i] = tgtG
                     if act[t, i] or uL[i] != 0.0:
-                        c = cost * abs(tgtL - uL[i]) * lastL[i]
+                        c, ci = _tcost(cost, Y, K, SIG[t, i], VLd[t, i], abs(tgtL - uL[i]) * lastL[i])
                         EL -= c
                         paid += c
                         csum += c * inv0
+                        isum += ci * inv0
                         uL[i] = tgtL
                 flat_t = -1
                 even = cross == 0
@@ -682,24 +781,47 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 qGa[nG_] = y
                 nG_ += 1
         eq[t] = EG + EL + pG + pL
-    return eq, rG_min, rL_min, ev_t[:nev], ev_v[:nev], paid, tG_min, tL_min, fsum, psum, csum
+        if t >= t0 and eq[t] > 1e-12:
+            ng = 0.0
+            npos = 0
+            for i in range(n):
+                if uG[i] != 0.0:
+                    ng += abs(uG[i]) * lastG[i]
+                    npos += 1
+            inv_acc += ng / (LEV[t] * eq[t] / 2.0)
+            np_acc += npos
+            nh += 1
+    nh = max(nh, 1)
+    return (eq, rG_min, rL_min, ev_t[:nev], ev_v[:nev], paid, tG_min, tL_min, fsum, psum, csum, isum, inv_acc / nh,
+            np_acc / nh)
 
 
 def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost: float, trig: float, wick: float,
                reentry_h: int = 24, naked_h: int = 1, resize_h: int = 720, band: float = 0.25,
                split: float = 0.5, cross: bool = False, W: np.ndarray | None = None, wcap: float = 0.0,
-               LEV: np.ndarray | None = None) -> dict:
+               LEV: np.ndarray | None = None, K: float = 0.0, Y: float = 0.0, fill: bool = False) -> dict:
+    """K: the starting capital in dollars (0 = scale-free, no impact); Y: the square-root impact coefficient; fill: fill
+    the pairs best first (by B["SC"]) up to wcap and B["CAP"]. The size inputs come from size_inputs() stored in B."""
     act = B["act"]
+    T, n = act.shape
     t0 = int(np.argmax(act.any(axis=1)))
     if W is None:
         W = np.ones(act.shape)
     if LEV is None:
         LEV = np.full(act.shape[0], float(lev))
-    eq, rgm, rlm, et, ev, paid, tgm, tlm, fs, ps, cs = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R),
-                                                   int(D), mmr, fee, cost, trig, wick, t0, int(reentry_h),
-                                                   int(naked_h), int(resize_h), float(band), float(split),
-                                                   int(bool(cross)), np.ascontiguousarray(W, dtype=np.float64),
-                                                   float(wcap), np.ascontiguousarray(LEV, dtype=np.float64))
+    if (Y > 0 or fill) and "SIG" not in B:
+        raise SystemExit("run_margin: impact or fill needs size_inputs() in the book")
+    z = np.zeros((T, n))
+    f64 = lambda x: np.ascontiguousarray(x, dtype=np.float64)    # noqa: E731
+    SC = B.get("SC", z)
+    if fill and "SC" not in B:
+        raise SystemExit("--weights fill ranks the pairs by the rotation's score: add --rotate L,H,1")
+    out = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R), int(D), mmr, fee, cost, trig, wick,
+                  t0, int(reentry_h), int(naked_h), int(resize_h), float(band), float(split), int(bool(cross)), f64(W),
+                  float(wcap), f64(LEV), float(K), float(Y), f64(B.get("SIG", z)), f64(B.get("VGd", z)),
+                  f64(B.get("VLd", z)), f64(B.get("CAP", z)), f64(np.where(np.isfinite(SC), SC, -1e300)),
+                  int(bool(fill)))
+    eq, rgm, rlm, et, ev, paid, tgm, tlm, fs, ps, cs, isum, invf, npair = out
     e = pd.Series(eq[t0:], index=B["grid"][t0:])
     yrs = len(e) / 8760
     dd = e / e.cummax() - 1
@@ -711,7 +833,8 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
             "min_margin_" + B["leader"] + "%": 100 * rlm if rlm < 1e8 else np.nan,
             "cap%/yr": 100 * (g_end ** (1 / yrs) - 1) if g_end > 0 else -100.0, "maxDD_cap%": 100 * dd.min(),
             "fund_cap%/yr": 100 * fs / yrs, "price_cap%/yr": 100 * ps / yrs,
-            "costs_cap%/yr": 100 * cs / yrs, "_events": [(B["grid"][t], "GLP"[v]) for t, v in zip(et, ev)],
+            "costs_cap%/yr": 100 * cs / yrs, "impact_cap%/yr": 100 * isum / yrs, "invested%": 100 * invf,
+            "pairs_held": npair, "_events": [(B["grid"][t], "GLP"[v]) for t, v in zip(et, ev)],
             "_eq": e, "_thin": (B["grid"][tgm], B["grid"][tlm])}
 
 
@@ -773,8 +896,8 @@ def dyn_leverage(bG: np.ndarray, bL: np.ndarray, lev: float, lmin: float, lmax: 
 
 def margin_weights(a, B: dict) -> np.ndarray | None:
     """--weights equal | volume | sqrtvol: each pair's share at a reset, from its traded value on the lagger over the
-    previous 30 days (past data only)."""
-    if a.weights == "equal":
+    previous 30 days (past data only). fill: no raw weights (the replay fills best first)."""
+    if a.weights in ("equal", "fill"):
         return None
     T = len(B["grid"])
     cs = np.vstack([np.zeros((1, B["VG"].shape[1])), np.cumsum(np.nan_to_num(B["VG"]), axis=0)])
@@ -783,15 +906,101 @@ def margin_weights(a, B: dict) -> np.ndarray | None:
     return np.sqrt(np.maximum(W, 0.0)) if a.weights == "sqrtvol" else np.maximum(W, 0.0)
 
 
+def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float]) -> int:
+    """margin --capital-musd: the same book at several dollar sizes, with the square-root impact on every trade."""
+    Ys = [float(x) for x in a.impact.split(",") if x.strip()]
+    levs = [float(x) for x in a.lev.split(",")]
+    sp = float(a.split_lagger.split(",")[0])
+    mmr, fee, cost, wick = a.mmr_pct / 100, a.liq_fee_pct / 100, a.cost_bp / 1e4, a.wick_pct / 100
+    fill = a.weights == "fill"
+    fds = [float(x) for x in a.fill_days.split(",") if x.strip()] if fill else [np.nan]
+    held = B["act"]
+    S, VGd, VLd = B["SIG"], B["VGd"], B["VLd"]
+    mg_, ml_ = held & (VGd > 0), held & (VLd > 0)
+    print(f"CURVE  the book at each starting capital: lev {','.join(f'{x:g}' for x in levs)}, even out every "
+          f"{a.focus_rebalance_h} h, delay {a.focus_delay_h} h, trigger {a.focus_trigger:g}, split {sp:g}, cost "
+          f"{a.cost_bp:g} bp per side, wick {a.wick_pct:g}%.\n   Every trade also pays the square-root impact on its "
+          f"own venue: Y x the pair's daily volatility x sqrt(trade $ / that venue's daily traded value $), both over "
+          f"the previous 30 d.\n   Y = 0: no impact (the scale-free result); 0.5-1 is the range usually measured on "
+          f"stocks and futures for orders worked through the day. A model, not a measurement.\n   "
+          + (f"FILL: at each ranking the pairs are filled best first by their spread over the lookback, each up to "
+             f"{100 * a.max_weight:g}% of the target and `fill days` of the thinner venue's daily traded value; what no "
+             f"pair can take stays in cash."
+             if fill else f"weights {a.weights}: every held pair gets its share whatever the size (no capacity limit, "
+                          f"the impact is the only brake)."))
+    if mg_.any():
+        print(f"   held pairs, median over the held hours: daily volatility {100 * np.median(S[held]):.1f}%, traded "
+              f"{np.median(VGd[mg_]) / 1e6:,.1f} $M a day on {B['lagger']}"
+              + (f", {np.median(VLd[ml_]) / 1e6:,.1f} $M on {B['leader']}" if ml_.any() else
+                 f"; no volume on {B['leader']} (its leg is costed as if it had the {B['lagger']} volume)"))
+    if not ml_.any():
+        B = dict(B, VLd=B["VGd"])
+    mgk, mlk = f"min_margin_{B['lagger']}%", f"min_margin_{B['leader']}%"
+    rows = []
+    for fd in fds:
+        Bf = dict(B, CAP=fd * B["THIN"]) if fill else B
+        for L in levs:
+            for Y in Ys:
+                for K in caps:
+                    r = run_margin(Bf, L, a.focus_rebalance_h, a.focus_delay_h, mmr, fee, cost, a.focus_trigger, wick,
+                                   a.reentry_h, a.naked_h, a.resize_h, a.band, sp, a.cross, W, a.max_weight, None,
+                                   K * 1e6, Y, fill)
+                    rows.append({"lev": L, "impact Y": Y, "capital $M": K, "fill days": fd, "cap%/yr": r["cap%/yr"],
+                                 "$M/yr": K * r["cap%/yr"] / 100, "maxDD_cap%": r["maxDD_cap%"],
+                                 "min_margin%": np.nanmin([r[mgk], r[mlk]]), "liq": len(r["_events"]),
+                                 "invested%": r["invested%"], "pairs held": r["pairs_held"],
+                                 "fund_cap%/yr": r["fund_cap%/yr"], "costs_cap%/yr": r["costs_cap%/yr"],
+                                 "of which impact": r["impact_cap%/yr"]})
+    C = pd.DataFrame(rows).sort_values(["lev", "impact Y", "capital $M", "fill days"])
+    if not fill:
+        C = C.drop(columns=["fill days"])
+    print("\n1. every run (invested% = average notional / target; pairs held = average over the hours)")
+    print(C.to_string(index=False))
+    keys = ["lev", "impact Y", "capital $M"]
+    ok = C[C.liq == 0]
+    F = ok.loc[ok.groupby(keys)["cap%/yr"].idxmax()] if len(ok) else ok
+    print("\n2. the frontier: at each capital the best run with no liquidation" + (" (the fill limit that earns the "
+          "most)" if fill else ""))
+    print(F.to_string(index=False) if len(F) else "   every run liquidated")
+    print("\n3. how big at each return (largest tested capital still at or above it), and the capital that earns the "
+          "most dollars")
+    for (L, Y), g in F.groupby(["lev", "impact Y"]):
+        parts = []
+        for th in (20, 15, 10):
+            s = g[g["cap%/yr"] >= th]
+            parts.append(f"{th}%+ up to {s['capital $M'].max():,.2f} $M" if len(s) else f"{th}%+ nowhere")
+        best = g.loc[g["$M/yr"].idxmax()]
+        print(f"   {L:g}x, Y {Y:g}: " + ", ".join(parts) + f"; most dollars {best['$M/yr']:,.2f} $M a year at "
+              f"{best['capital $M']:,.2f} $M ({best['cap%/yr']:.1f}%)")
+    _save(a, "margin_curve", C.set_index(keys))
+    return 0
+
+
 def cmd_margin(a) -> int:
     _fmt()
-    B, every, info = _apply_rotate(a, load_book(a))
+    caps = [float(x) for x in a.capital_musd.split(",") if x.strip()] if a.capital_musd else []
+    B0 = load_book(a)
+    if caps or a.weights == "fill":
+        B0.update(size_inputs(B0, a.cap_days))                # trailing, so taken before the rotation cuts the start
+    B, every, info = _apply_rotate(a, B0)
+    if a.weights == "fill":
+        if info is None:
+            raise SystemExit("--weights fill ranks the pairs by the rotation's score: add --rotate L,H,1 (1 = every "
+                             "pair with a positive spread may be filled)")
+        if not caps:
+            raise SystemExit("--weights fill needs dollars: add --capital-musd, e.g. 0.5,1,2,5,10,20,50")
+        if a.max_weight <= 0:
+            a.max_weight = 0.05
+            print("FILL  one pair at most 5% of the book (set --max-weight to change)")
     W = margin_weights(a, B)
-    if a.weights != "equal" or a.max_weight > 0:
-        desc = "equal" if a.weights == "equal" else f"{a.weights} of the traded value on {B['lagger']} over the previous 30 d"
+    if a.weights not in ("equal", "fill") or a.max_weight > 0:
+        desc = ("equal" if a.weights == "equal" else "fill best first" if a.weights == "fill" else
+                f"{a.weights} of the traded value on {B['lagger']} over the previous 30 d")
         print(f"WEIGHTS  {desc}" + (f"; one pair at most {100 * a.max_weight:g}% of the book" if a.max_weight > 0 else ""))
     if info is not None:
         a.resize_h = 24 * info["hd"]                           # positions are reset at every re-ranking
+    if caps:
+        return margin_curve(a, B, W, caps)
     levs = [float(x) for x in a.lev.split(",")]
     Rs = [int(x) for x in a.rebalance_h.split(",")]
     Ds = [int(x) for x in a.delay_h.split(",")]
@@ -2303,6 +2512,46 @@ def cmd_selftest(a) -> int:
     oks.append((f"dynamic leverage: calm {lv[1900]:.2f}x, after the volatility doubles {lv[2290]:.2f}x (expect 4, 2)",
                 abs(lv[1900] - 4) < 0.05 and abs(lv[2290] - 2) < 0.1))
 
+    # 19) impact: one flat pair, 2x pooled, so $K of notional per leg; daily volatility 4%, $1M traded a day on each
+    #     venue, Y 0.5. $10k is 1% of a day: 0.5 x 4% x 0.1 = 20 bp per leg, 0.4% of capital to open; $40k: 0.8%
+    T19 = 24 * 20
+    one = lambda v: np.full((T19, 1), float(v))                   # noqa: E731
+    B19 = {"grid": pd.date_range("2025-01-01", periods=T19, freq="h"), "names": ["AAA"], "PG": one(100), "PL": one(100),
+           "payG": one(0), "payL": one(0), "act": np.ones((T19, 1), bool), "VG": one(0), "VL": one(0), "lagger": "lag",
+           "leader": "lead", "SIG": one(0.04), "VGd": one(1e6), "VLd": one(1e6), "CAP": one(1e12)}
+    e19 = [run_margin(B19, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True, K=k, Y=0.5)["_eq"].iloc[-1]
+           for k in (1e4, 4e4)]
+    oks.append((f"square-root impact: equity after opening $10k {e19[0]:.4f}, $40k {e19[1]:.4f} (expect 0.9960, 0.9920)",
+                abs(e19[0] - 0.996) < 1e-9 and abs(e19[1] - 0.992) < 1e-9))
+
+    # 20) fill: A, B, C rank 3, 2, 1, D has a negative spread; capacity A $1M, B $1M, C $10M, D $100M; at most 50% a
+    #     pair; 2x, so the target per leg equals the capital. $0.4M: A and B half each. $4M: A 25%, B 25%, C 50%.
+    #     $40M: A 2.5%, B 2.5%, C 25%, D never: 30% invested
+    n20 = 4
+    many = lambda v: np.tile(np.asarray(v, float), (T19, 1))      # noqa: E731
+    B20 = {"grid": B19["grid"], "names": ["A", "B", "C", "D"], "PG": many([100] * n20), "PL": many([100] * n20),
+           "payG": many([0] * n20), "payL": many([0] * n20), "act": np.ones((T19, n20), bool), "VG": many([0] * n20),
+           "VL": many([0] * n20), "lagger": "lag", "leader": "lead", "SIG": many([0.04] * n20),
+           "VGd": many([1e9] * n20), "VLd": many([1e9] * n20), "CAP": many([1e6, 1e6, 1e7, 1e8]),
+           "SC": many([3, 2, 1, -1])}
+    f20 = [run_margin(B20, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True, wcap=0.5, K=k, fill=True)
+           for k in (4e5, 4e6, 4e7)]
+    got = [(round(r["invested%"], 6), round(r["pairs_held"], 6)) for r in f20]
+    oks.append((f"fill best first: (invested %, pairs) at $0.4M {got[0]}, $4M {got[1]}, $40M {got[2]} (expect (100, 2), "
+                f"(100, 3), (30, 3))", got == [(100.0, 2.0), (100.0, 3.0), (30.0, 3.0)]))
+
+    # 21) size inputs: closes alternate 100 / 101 (about +-1% an hour), 1M coins an hour: daily volatility about
+    #     1% x sqrt 24 = 4.9%; about $2,412M traded a day; capacity a quarter of that
+    root21 = Path(tempfile.mkdtemp(prefix="carryrisk_"))
+    zig = np.where(np.arange(T) % 2 == 0, 100.0, 101.0)
+    _write_synth(root21, "AAA", "lag", grid, zig, 0.0)
+    _write_synth(root21, "AAA", "lead", grid, zig, 0.0)
+    S21 = size_inputs(load_book(argparse.Namespace(lagger="lag", leader="lead", symbols="", since="", until="",
+                                                   data=str(root21))), 0.25)
+    s21, v21, c21 = S21["SIG"][-1, 0], S21["VGd"][-1, 0] / 1e6, S21["CAP"][-1, 0] / 1e6
+    oks.append((f"size inputs: daily volatility {100 * s21:.2f}%, traded {v21:,.0f} $M a day, capacity {c21:,.0f} $M "
+                f"(expect 4.87, 2,412, 603)", abs(s21 - 0.0487) < 0.001 and abs(v21 - 2412) < 1 and abs(c21 - 603) < 0.5))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -2321,9 +2570,16 @@ def main() -> int:
         p.add_argument("--leader", default="binance", help="venue holding the longs")
         p.add_argument("--symbols", default="", help="base assets; default: every one with files on both venues")
         p.add_argument("--exclude", default="", help="base assets to leave out, e.g. HYPE,BTC")
-        p.add_argument("--weights", default="equal", choices=["equal", "volume", "sqrtvol"],
+        p.add_argument("--weights", default="equal", choices=["equal", "volume", "sqrtvol", "fill"],
                        help="margin: notional per pair at a reset: equal, or by the lagger's traded value over the "
-                            "previous 30 days (or its square root)")
+                            "previous 30 days (or its square root); fill = best spread first, each pair up to "
+                            "--max-weight and --cap-days of volume (needs --rotate and --capital-musd)")
+        p.add_argument("--capital-musd", default="", help="margin: starting capital(s) in $M, e.g. 0.5,1,2,5,10,20,50: "
+                                                          "the book at each size with the impact of its trades")
+        p.add_argument("--impact", default="0,0.25,0.5", help="margin --capital-musd: square-root impact coefficient(s) Y")
+        p.add_argument("--fill-days", default="0.01,0.03,0.1,0.25", help="margin --weights fill: a pair's largest "
+                                                                         "position, in days of the thinner venue's "
+                                                                         "traded value (each is tried)")
         p.add_argument("--lev-dyn", default="", help="margin: LMIN,LMAX: leverage scaled down when the book's recent "
                                                      "volatility is above its past median and up when below")
         p.add_argument("--cap-days", type=float, default=0.25, help="margin: a pair's position stays within this many "
