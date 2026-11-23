@@ -433,7 +433,8 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
     (SIG daily volatility, VGd / VLd daily traded value in $). fill = 1: at a reset the pairs are filled best first by
     SC, each up to wcap of the target notional and CAP dollars, until the target is used (what no pair can take stays
     in cash). yG, yL: the collateral's own yield a year on each venue (paid hourly on that account's positive equity;
-    money in transit earns nothing); cG, cL: its collateral value ratio there (margin counts cG x equity).
+    money in transit earns nothing; pooled: on the pooled equity at split x yG + (1 - split) x yL); cG, cL: its
+    collateral value ratio there (margin counts cG x equity).
     A liquidated account loses its positions and fee x notional (its equity cannot go below zero); the other venue's
     legs are closed naked_h hours later (0 = at the same close, 1 = at the next one). Then equity is evened out and the
     book reopens once the transfer has arrived and reentry_h hours have passed."""
@@ -502,9 +503,14 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
         fsum += fc * inv0
         psum += pc * inv0
         if t >= t0 and (yG != 0.0 or yL != 0.0):              # the collateral earns its own yield
-            yc = max(EG, 0.0) * yG / 8760.0 + max(EL, 0.0) * yL / 8760.0
-            EG += max(EG, 0.0) * yG / 8760.0
-            EL += max(EL, 0.0) * yL / 8760.0
+            if cross == 1:                                    # one pooled account: one equity, blended rate
+                yc = max(EG + EL, 0.0) * (yG * split + yL * (1.0 - split)) / 8760.0
+                EG += yc * split
+                EL += yc * (1.0 - split)
+            else:
+                yc = max(EG, 0.0) * yG / 8760.0 + max(EL, 0.0) * yL / 8760.0
+                EG += max(EG, 0.0) * yG / 8760.0
+                EL += max(EL, 0.0) * yL / 8760.0
             ysum += yc * inv0
         while hG < nG_ and qGt[hG] <= t:                       # transfers that have landed
             EG += qGa[hG]
@@ -2727,6 +2733,18 @@ def cmd_selftest(a) -> int:
     r24 = run_margin(B19, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True, cyield=(0.04, 0.0))
     oks.append((f"collateral yield: {r24['yield_cap%/yr']:.2f}%/yr on capital, growth {r24['cap%/yr']:.2f}% (expect about 2.00, "
                 f"2.02)", abs(r24["yield_cap%/yr"] - 2.0) < 0.02 and abs(r24["cap%/yr"] - 2.02) < 0.03))
+
+    # 26) pooled account: prices triple, so the short leg's own equity goes deeply negative and the long leg's grows;
+    #     the pooled equity stays 1 and earns the blended 0.5 x 0% + 0.5 x 4% = 2% a year, not 4% on the long leg alone
+    T26 = 24 * 200
+    up = np.linspace(100.0, 300.0, T26)[:, None]
+    B26 = dict(B19, grid=pd.date_range("2025-01-01", periods=T26, freq="h"), PG=up.copy(), PL=up.copy(),
+               payG=np.zeros((T26, 1)), payL=np.zeros((T26, 1)), act=np.ones((T26, 1), bool), VG=np.zeros((T26, 1)),
+               VL=np.zeros((T26, 1)), SIG=np.full((T26, 1), 0.04), VGd=np.full((T26, 1), 1e6),
+               VLd=np.full((T26, 1), 1e6), CAP=np.full((T26, 1), 1e12))
+    r26 = run_margin(B26, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True, cyield=(0.0, 0.04))
+    oks.append((f"pooled collateral yield while one leg's equity is negative: {r26['yield_cap%/yr']:.2f}%/yr (expect 2.00)",
+                abs(r26["yield_cap%/yr"] - 2.0) < 0.05))
 
     # 25) collateral value ratio: the 25% spike at 3x leaves the lagger 0.125 against 1.875 of notional (6.7%): no
     #     liquidation; if its collateral counts only 10%, 0.7% is below the 1% maintenance -> liquidated
