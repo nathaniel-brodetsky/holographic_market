@@ -118,6 +118,16 @@ def ofi_signal(E: dict, window_us: int, depth_us: int = 300_000_000, use_trades:
     return np.where(depth > 0, win / depth, 0.0)
 
 
+def imb_signal(E: dict) -> np.ndarray:
+    """Queue imbalance at the touch, (bid size - ask size) / (bid size + ask size) of the latest quote, at every event:
+    +1 = all the displayed size is on the bid (price tends to tick up), -1 = all on the ask."""
+    q = E["kind"] == 1
+    bs = pd.Series(np.where(q, E["f2"], np.nan)).ffill().to_numpy()
+    az = pd.Series(np.where(q, E["f4"], np.nan)).ffill().to_numpy()
+    tot = bs + az
+    return np.where(tot > 0, (bs - az) / np.where(tot > 0, tot, 1.0), 0.0)
+
+
 # ── the queue model ─────────────────────────────────────────────────────────────────────────────────────────────
 @njit(cache=True)
 def _mm_side(t, kind, f1, f2, f3, f4, sig, side, lat, k, cf, use_filter):
@@ -357,15 +367,17 @@ def cmd_fills(a) -> int:
     filters = [x.strip() for x in a.filters.split(",") if x.strip()]
     hs = [float(x) for x in a.horizons_s.split(",")]
     rows = []
+    sdesc = ("queue imbalance at the touch, (bid - ask size) / total" if a.signal == "imb" else
+             f"OFI window {a.window_ms:g} ms{' + trades' if a.with_trades else ''}")
     print(f"FILLS  {len(files)} venue-symbol-days under {a.data}; one order a side at the touch, cancel-ahead "
-          f"{a.cancel_ahead:g}, OFI window {a.window_ms:g} ms{' + trades' if a.with_trades else ''}, clock {a.clock}. "
+          f"{a.cancel_ahead:g}, filter signal: {sdesc}, clock {a.clock}. "
           f"markout = mid h s later vs the fill, bp in our favour; net = markout - maker fee.", flush=True)
     for v, base, day, qp, tp in files:
         E = load_day(qp, tp, a.clock)
         if E["n_quotes"] < 1000:
             continue
         qt, qm, spr = mids(E)
-        sig = ofi_signal(E, int(a.window_ms * 1000), use_trades=a.with_trades)
+        sig = imb_signal(E) if a.signal == "imb" else ofi_signal(E, int(a.window_ms * 1000), use_trades=a.with_trades)
         hours = (E["t"][-1] - E["t"][0]) / 3.6e9
         mk, _ = _fees(a, v)
         for lat in lats:
@@ -545,6 +557,12 @@ def cmd_selftest(a) -> int:
     oks.append((f"entry with no sellers: maker {bool(mkr[0])}, cost {cost:.2f} bp after {w[0] / S:.0f} s (expect False, "
                 f"9.998, 30)", (not mkr[0]) and abs(cost - (0.05 / 100.05 * 1e4 + 5)) < 1e-6 and w[0] == 30 * S))
 
+    # 7) queue imbalance: 30 on the bid and 10 on the ask -> +0.5, carried to the trade that follows
+    E7 = _synth([("q", 0, 100.0, 30.0, 100.1, 10.0), ("t", S, -1.0, 100.0, 1.0)])
+    i7 = imb_signal(E7)
+    oks.append((f"queue imbalance {i7[0]:+.2f}, at the next trade {i7[1]:+.2f} (expect +0.50, +0.50)",
+                abs(i7[0] - 0.5) < 1e-12 and abs(i7[1] - 0.5) < 1e-12))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -570,6 +588,8 @@ def main() -> int:
         p.add_argument("--filters", default="none,-1,-0.5,0", help="fills: quote the bid while OFI >= f, the ask while "
                                                                   "OFI <= -f ('none' = always)")
         p.add_argument("--window-ms", type=float, default=1000.0, help="fills: OFI window")
+        p.add_argument("--signal", default="ofi", choices=["ofi", "imb"], help="fills: filter on order-flow imbalance "
+                                                                             "or on the queue imbalance at the touch")
         p.add_argument("--with-trades", action="store_true", help="fills: add signed trade size to the OFI")
         p.add_argument("--horizons-s", default="1,5,30,60", help="fills: markout horizons")
         p.add_argument("--waits-s", default="5,30,120,600", help="entry: seconds to wait before crossing")
