@@ -18,7 +18,11 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
             depth, current rates, which are missing from your data (with the download line); and every Binance USDC
             perp with a USDT twin (open interest, rates)
   fetch     (network) Binance USDT and USDC perps: hourly closes and funding into <data>/binance and
-            <data>/binanceusdc, so `--lagger binanceusdc --leader binance` runs the same lab on one venue
+            <data>/binanceusdc, so `--lagger binanceusdc --leader binance` runs the same lab on one venue;
+            --venue hyperliquid: Hyperliquid funding (from 2025) and the latest 5,000 hourly closes, plus the Binance
+            USDT twins, for `--lagger hyperliquid --leader binance`
+  spread    funding alone, short the lagger / long the leader, over the whole funding history: by pair and year
+            (needs no prices, so it reaches further back than `book` where a venue keeps few candles)
   selftest  synthetic data with known answers
 
   python research/carryrisk.py selftest
@@ -33,6 +37,8 @@ hourly, on the files fundspread.py downloads (~/hma_data/fundspread/<venue>/<BAS
   python research/carryrisk.py capacity --hold-days 0.1,0.25,0.5,1 --oi-share 0.05,0.1,0.2
   python research/carryrisk.py fetch --symbols TIA,ENA      # default: every Binance USDC perp with a USDT twin
   python research/carryrisk.py book --lagger binanceusdc --leader binance
+  python research/carryrisk.py fetch --venue hyperliquid    # top 30 by open interest (--hl-top), or --symbols
+  python research/carryrisk.py spread --lagger hyperliquid --leader binance
   every command: --lagger htx --leader binance --symbols BTC,ETH,... --since 2024-01-01 --mmr-pct 1 --out ''
 
 Units: P&L is in % of notional per leg unless a column says "cap" (% of capital). Capital at leverage L per leg is
@@ -306,26 +312,39 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
     ev_v = np.zeros(T, np.int64)
     nev = 0
     paid = 0.0
+    fsum = 0.0                                                # funding, price P&L and trading costs, each over the
+    psum = 0.0                                                # equity at the start of the hour, summed over hours
+    csum = 0.0
     naked = 0
     naked_t = 0
     flat_t = -1
     dead = False
     for t in range(T):
+        e0 = EG + EL + pG + pL
+        inv0 = 1.0 / e0 if e0 > 1e-12 else 0.0
+        fc = 0.0
+        pc = 0.0
         for i in range(n):                                   # mark to market and funding on held legs
             g = PG[t, i]
             l_ = PL[t, i]
             if uG[i] != 0.0 and g == g:
                 if lastG[i] == lastG[i]:
+                    pc += uG[i] * (g - lastG[i])
                     EG += uG[i] * (g - lastG[i])
+                fc += -uG[i] * g * payG[t, i] * 1e-4
                 EG += -uG[i] * g * payG[t, i] * 1e-4
             if uL[i] != 0.0 and l_ == l_:
                 if lastL[i] == lastL[i]:
+                    pc += uL[i] * (l_ - lastL[i])
                     EL += uL[i] * (l_ - lastL[i])
+                fc -= uL[i] * l_ * payL[t, i] * 1e-4
                 EL -= uL[i] * l_ * payL[t, i] * 1e-4
             if g == g:
                 lastG[i] = g
             if l_ == l_:
                 lastL[i] = l_
+        fsum += fc * inv0
+        psum += pc * inv0
         while hG < nG_ and qGt[hG] <= t:                       # transfers that have landed
             EG += qGa[hG]
             pG -= qGa[hG]
@@ -344,11 +363,13 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                     c = cost * abs(uL[i]) * lastL[i]
                     EL -= c
                     paid += c
+                    csum += c * inv0
                     uL[i] = 0.0
                 if naked == 2 and uG[i] != 0.0:
                     c = cost * abs(uG[i]) * lastG[i]
                     EG -= c
                     paid += c
+                    csum += c * inv0
                     uG[i] = 0.0
             naked = 0
             half = (EG + EL + pG + pL) * split                # move money to the liquidated venue at once
@@ -374,6 +395,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 EG -= cost * abs(uG[i]) * lastG[i]
                 EL -= cost * abs(uL[i]) * lastL[i]
                 paid += c
+                csum += c * inv0
                 uG[i] = 0.0
                 uL[i] = 0.0
         NG = 0.0
@@ -452,11 +474,13 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                     c = cost * abs(uL[i]) * lastL[i]
                     EL -= c
                     paid += c
+                    csum += c * inv0
                     uL[i] = 0.0
                 if naked == 2 and uG[i] != 0.0:
                     c = cost * abs(uG[i]) * lastG[i]
                     EG -= c
                     paid += c
+                    csum += c * inv0
                     uG[i] = 0.0
             naked = 0
             half = (EG + EL + pG + pL) * split
@@ -525,11 +549,13 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                         c = cost * abs(tgtG - uG[i]) * lastG[i]
                         EG -= c
                         paid += c
+                        csum += c * inv0
                         uG[i] = tgtG
                     if act[t, i] or uL[i] != 0.0:
                         c = cost * abs(tgtL - uL[i]) * lastL[i]
                         EL -= c
                         paid += c
+                        csum += c * inv0
                         uL[i] = tgtL
                 flat_t = -1
                 even = cross == 0
@@ -551,7 +577,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                 qGa[nG_] = y
                 nG_ += 1
         eq[t] = EG + EL + pG + pL
-    return eq, rG_min, rL_min, ev_t[:nev], ev_v[:nev], paid, tG_min, tL_min
+    return eq, rG_min, rL_min, ev_t[:nev], ev_v[:nev], paid, tG_min, tL_min, fsum, psum, csum
 
 
 def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost: float, trig: float, wick: float,
@@ -559,20 +585,21 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
                split: float = 0.5, cross: bool = False) -> dict:
     act = B["act"]
     t0 = int(np.argmax(act.any(axis=1)))
-    eq, rgm, rlm, et, ev, paid, tgm, tlm = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R),
+    eq, rgm, rlm, et, ev, paid, tgm, tlm, fs, ps, cs = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R),
                                                    int(D), mmr, fee, cost, trig, wick, t0, int(reentry_h),
                                                    int(naked_h), int(resize_h), float(band), float(split),
                                                    int(bool(cross)))
     e = pd.Series(eq[t0:], index=B["grid"][t0:])
     yrs = len(e) / 8760
     dd = e / e.cummax() - 1
-    g_end = e.iloc[-1] / e.iloc[0] if e.iloc[0] > 0 else np.nan
+    g_end = e.iloc[-1] / 1.0                                  # from the starting capital, before the entry costs
     return {"liq_" + B["lagger"]: int((ev == 0).sum()), "liq_" + B["leader"]: int((ev == 1).sum()),
             "liq_pooled": int((ev == 2).sum()),
             "liq/yr": len(ev) / yrs, "min_margin_" + B["lagger"] + "%": 100 * rgm if rgm < 1e8 else np.nan,
             "min_margin_" + B["leader"] + "%": 100 * rlm if rlm < 1e8 else np.nan,
             "cap%/yr": 100 * (g_end ** (1 / yrs) - 1) if g_end > 0 else -100.0, "maxDD_cap%": 100 * dd.min(),
-            "costs_cap%/yr": 100 * paid / yrs, "_events": [(B["grid"][t], "GLP"[v]) for t, v in zip(et, ev)],
+            "fund_cap%/yr": 100 * fs / yrs, "price_cap%/yr": 100 * ps / yrs,
+            "costs_cap%/yr": 100 * cs / yrs, "_events": [(B["grid"][t], "GLP"[v]) for t, v in zip(et, ev)],
             "_eq": e, "_thin": (B["grid"][tgm], B["grid"][tlm])}
 
 
@@ -592,7 +619,8 @@ def cmd_margin(a) -> int:
           f"often equity is evened out between venues; delay_h = transfer time;\n   trigger = emergency top-up when "
           f"an account falls below trigger x maintenance (0 = off). min_margin = lowest equity / notional seen.\n   split = "
           f"share of equity kept on {B['lagger']}: its own leverage is lev x 0.5 / split, and it is what a {B['lagger']} "
-          f"default takes." + ("\n   CROSS: both legs in one margin account (prime broker / unified account): "
+          f"default takes.\n   fund / price / costs = each hour's funding, price P&L and trading costs over that hour's "
+          f"equity, per year (they add up to the log growth, before liquidation fees)." + ("\n   CROSS: both legs in one margin account (prime broker / unified account): "
                                "rebalance, delay, trigger and split do not apply." if a.cross else ""))
     rows, keep = [], {}
     for sp in splits:
@@ -1001,7 +1029,8 @@ def capacity_curve(rate_pct: pd.Series, size_musd: pd.Series) -> dict:
             "top3 share%": 100 * float(usd.nlargest(3).sum()) / tu if tu > 0 else np.nan, "_usd": usd, "_n": n}
 
 
-UNIVERSE_FILES = {"htx": ("universe.csv", "htx"), "binanceusdc": ("universe_usdc.csv", "usdc")}   # lagger -> file, prefix
+UNIVERSE_FILES = {"htx": ("universe.csv", "htx"), "binanceusdc": ("universe_usdc.csv", "usdc"),
+                  "hyperliquid": ("universe_hl.csv", "hl")}   # lagger -> file, prefix
 
 
 def _universe_path(a, lag: str) -> Path | None:
@@ -1316,13 +1345,52 @@ def cmd_universe(a) -> int:
                  "usdc_rate_bp8h", "bnb_rate_bp8h", "usdc-usdt bp8h"]].to_string(index=False))
         print(f"\n   fetch their history (Binance only, both quotes; existing files are kept):\n   python research/"
               f"carryrisk.py fetch --symbols {','.join(C.base)}")
+    # 6. Hyperliquid: a separate venue (its own USDC collateral), funding every hour, the same 1 bp per 8 h base rate
+    Hl = parse_hl(_post(HL_API, {"type": "metaAndAssetCtxs"}, fatal=False))
+    X = pd.DataFrame()
+    if len(Hl):
+        X = Hl.merge(BT[["base", "bnb_symbol", "bnb_px", "bnb_turnover_musd", "bnb_rate_bp", "bnb_interval_h"]],
+                     on="base", how="inner")
+        known = pd.concat([U.set_index("base").get("bnb_oi_musd", pd.Series(dtype=float)),
+                           C.set_index("base").get("bnb_oi_musd", pd.Series(dtype=float)) if len(C) else
+                           pd.Series(dtype=float)]).groupby(level=0).first()
+        print(f"   Hyperliquid: {len(Hl)} perps, {len(X)} with a Binance USDT twin; Binance open interest for the rest "
+              f"...", flush=True)
+        for i in X.index:
+            k = _f(known.get(X.at[i, "base"]))
+            if not np.isfinite(k):
+                o = _get(f"{B_API}/fapi/v1/openInterest?symbol={X.at[i, 'bnb_symbol']}", fatal=False) or {}
+                k = _f(o.get("openInterest")) * X.at[i, "bnb_px"] / 1e6
+                time.sleep(0.12)
+            X.at[i, "bnb_oi_musd"] = k
+        X["bnb_rate_bp8h"] = X.bnb_rate_bp * 8 / X.bnb_interval_h
+        X["hl-bnb bp8h"] = X.hl_rate_bp8h - X.bnb_rate_bp8h
+        X["in_data"] = X.base.isin(have("hyperliquid") & have("binance"))
+        X = X.sort_values("hl_oi_musd", ascending=False)
+        hb = X.base.isin(["BTC", "ETH"])
+        hx = U[~U.base.isin(["BTC", "ETH"])]
+        print(f"\n6. Hyperliquid perps with a Binance USDT twin ({len(X)}): separate venue and collateral, like HTX. "
+              f"Rates are one print each.\n   hl-bnb = what a short Hyperliquid / long Binance pair collects per 8 h "
+              f"now; median {X['hl-bnb bp8h'].median():+.2f} bp, positive in {int((X['hl-bnb bp8h'] > 0).sum())} of "
+              f"{len(X)}.\n   Without BTC, ETH: Hyperliquid open interest ${X[~hb].hl_oi_musd.sum():,.0f}M, 24 h "
+              f"${X[~hb].hl_turnover_musd.sum():,.0f}M; HTX (same filter, its {len(hx)} coins) open interest "
+              f"${hx.htx_oi_musd.sum():,.0f}M, 24 h ${hx.htx_turnover_musd.sum():,.0f}M")
+        if "BTC" in set(X.base):
+            print(f"   check: BTC open interest on Hyperliquid ${X.loc[X.base == 'BTC', 'hl_oi_musd'].iloc[0]:,.0f}M "
+                  f"(open interest x mark; billions expected)")
+        print(X[["base", "in_data", "hl_oi_musd", "hl_turnover_musd", "bnb_oi_musd", "bnb_turnover_musd",
+                 "hl_rate_bp8h", "bnb_rate_bp8h", "hl-bnb bp8h"]].head(50).to_string(index=False))
+        print(f"\n   fetch their history (Hyperliquid funding since 2025-01-01 and the latest 5,000 hours of prices; "
+              f"the top {a.hl_top} by open interest):\n   python research/carryrisk.py fetch --venue hyperliquid")
     if a.out:
         out = Path(a.out).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         U.to_csv(out / "universe.csv", index=False)
         if len(C):
             C.to_csv(out / "universe_usdc.csv", index=False)
-        print(f"\nsaved {out / 'universe.csv'}{' and universe_usdc.csv' if len(C) else ''} (`capacity` reads them)")
+        if len(X):
+            X.to_csv(out / "universe_hl.csv", index=False)
+        print(f"\nsaved universe.csv, universe_usdc.csv, universe_hl.csv under {out} (`capacity` reads them)")
     return 0
 
 
@@ -1363,56 +1431,222 @@ def funding_frame(rows: list) -> pd.DataFrame:
 def cmd_fetch(a) -> int:
     import time
     root = Path(a.data).expanduser()
-    since = int(pd.Timestamp(a.since or "2023-01-01").value // 1_000_000)
     now = int(pd.Timestamp.now(tz="UTC").value // 1_000_000)
     info = _get(f"{B_API}/fapi/v1/exchangeInfo")
     maps = {q: bnb_symbols(info, q) for q in QUOTE_DIR}
-    quotes = list(QUOTE_DIR) if a.quote == "both" else [a.quote]
-    bases = [x.strip().upper() for x in a.symbols.split(",") if x.strip()] or sorted(set(maps["USDC"]) & set(maps["USDT"]))
-    print(f"FETCH  Binance {'/'.join(quotes)} perps, hourly closes and funding since {pd.Timestamp(since, unit='ms'):%Y-%m-%d}"
-          f", {len(bases)} coins -> {root}/{{{','.join(QUOTE_DIR[q] for q in quotes)}}}; existing files are "
-          f"{'replaced' if a.overwrite else 'kept'}", flush=True)
+    asked = [x.strip().upper() for x in a.symbols.split(",") if x.strip()]
+
+    def binance_one(b: str, q: str, since: int) -> None:
+        d = root / QUOTE_DIR[q]
+        fp, ff = d / f"{b}_perp1h.csv.gz", d / f"{b}_funding.csv.gz"
+        if b not in maps[q]:
+            print(f"   {b:<8} binance {q}: not listed")
+            return
+        if fp.exists() and ff.exists() and not a.overwrite:
+            print(f"   {b:<8} binance {q}: on disk, kept")
+            return
+        sym, mult = maps[q][b]
+        rows, t = [], since
+        while t < now:
+            r = _get(f"{B_API}/fapi/v1/klines?symbol={sym}&interval=1h&startTime={t}&limit=1000", fatal=False)
+            time.sleep(0.25)
+            if not r:
+                break
+            rows += r
+            t = int(r[-1][0]) + HOUR
+            if len(r) < 1000:
+                break
+        fr, t = [], since
+        while t < now:
+            r = _get(f"{B_API}/fapi/v1/fundingRate?symbol={sym}&startTime={t}&limit=1000", fatal=False)
+            time.sleep(0.7)                                       # this endpoint allows 500 requests per 5 minutes
+            if not r:
+                break
+            fr += r
+            t = int(r[-1]["fundingTime"]) + 1
+            if len(r) < 1000:
+                break
+        _write_pair(fp, ff, kline_frame(rows, mult), funding_frame(fr), f"{b:<8} binance {q}: {sym}")
+
+    if a.venue == "binance":
+        since = int(pd.Timestamp(a.since or "2023-01-01").value // 1_000_000)
+        quotes = list(QUOTE_DIR) if a.quote == "both" else [a.quote]
+        bases = asked or sorted(set(maps["USDC"]) & set(maps["USDT"]))
+        print(f"FETCH  Binance {'/'.join(quotes)} perps, hourly closes and funding since "
+              f"{pd.Timestamp(since, unit='ms'):%Y-%m-%d}, {len(bases)} coins -> {root}/"
+              f"{{{','.join(QUOTE_DIR[q] for q in quotes)}}}; existing files are {'replaced' if a.overwrite else 'kept'}",
+              flush=True)
+        for b in bases:
+            for q in quotes:
+                binance_one(b, q, since)
+        return 0
+
+    # Hyperliquid: funding is paid every hour; its API keeps only the latest 5,000 candles per interval
+    since = int(pd.Timestamp(a.since or "2025-01-01").value // 1_000_000)
+    H = parse_hl(_post(HL_API, {"type": "metaAndAssetCtxs"}))
+    H = H[H.base.isin(set(maps["USDT"]))].sort_values("hl_oi_musd", ascending=False)
+    bases = asked or list(H.base.head(a.hl_top))
+    hl = H.set_index("base")
+    d = root / "hyperliquid"
+    print(f"FETCH  Hyperliquid perps: funding since {pd.Timestamp(since, unit='ms'):%Y-%m-%d}, the latest 5,000 hourly "
+          f"candles; {len(bases)} coins -> {d}, Binance USDT twins -> {root / 'binance'} (from 2023-01-01). About "
+          f"{len(bases) * (2.5 * (now - since) / HOUR / 500 + 6) / 60:.0f} min at the API's request budget.", flush=True)
     for b in bases:
-        for q in quotes:
-            d = root / QUOTE_DIR[q]
-            fp, ff = d / f"{b}_perp1h.csv.gz", d / f"{b}_funding.csv.gz"
-            if b not in maps[q]:
-                print(f"   {b:<8} {q}: not listed")
-                continue
-            if fp.exists() and ff.exists() and not a.overwrite:
-                print(f"   {b:<8} {q}: on disk, kept")
-                continue
-            sym, mult = maps[q][b]
-            rows, t = [], since
-            while t < now:
-                r = _get(f"{B_API}/fapi/v1/klines?symbol={sym}&interval=1h&startTime={t}&limit=1000", fatal=False)
-                time.sleep(0.25)
-                if not r:
-                    break
-                rows += r
-                t = int(r[-1][0]) + HOUR
-                if len(r) < 1000:
-                    break
+        if b not in hl.index:
+            print(f"   {b:<8} hyperliquid: not listed with a Binance USDT twin")
+            continue
+        coin, mult = hl.at[b, "hl_coin"], float(hl.at[b, "hl_mult"])
+        fp, ff = d / f"{b}_perp1h.csv.gz", d / f"{b}_funding.csv.gz"
+        if fp.exists() and ff.exists() and not a.overwrite:
+            print(f"   {b:<8} hyperliquid: on disk, kept")
+        else:
+            c = _post(HL_API, {"type": "candleSnapshot", "req": {"coin": coin, "interval": "1h",
+                                                                 "startTime": now - 5000 * HOUR, "endTime": now}},
+                      fatal=False) or []
+            time.sleep(5.5)                                       # weight 20 + 1 per 60 candles, 1,200 a minute
             fr, t = [], since
             while t < now:
-                r = _get(f"{B_API}/fapi/v1/fundingRate?symbol={sym}&startTime={t}&limit=1000", fatal=False)
-                time.sleep(0.7)                                   # this endpoint allows 500 requests per 5 minutes
+                r = _post(HL_API, {"type": "fundingHistory", "coin": coin, "startTime": t}, fatal=False)
+                time.sleep(2.5)                                   # weight 20 + 1 per 20 prints
                 if not r:
                     break
                 fr += r
-                t = int(r[-1]["fundingTime"]) + 1
-                if len(r) < 1000:
+                last = int(r[-1]["time"])
+                if last + 1 <= t or last >= now - HOUR:
                     break
-            K, F = kline_frame(rows, mult), funding_frame(fr)
-            if not len(K):
-                print(f"   {b:<8} {q}: no candles")
-                continue
-            d.mkdir(parents=True, exist_ok=True)
-            K.to_csv(fp, index=False)
-            F.to_csv(ff, index=False)
-            iv = float(np.median(np.diff(F.ts.to_numpy()))) / HOUR if len(F) > 2 else np.nan
-            print(f"   {b:<8} {q}: {sym}, {len(K):,} hours from {pd.Timestamp(int(K.ts.iloc[0]), unit='ms'):%Y-%m-%d}, "
-                  f"{len(F):,} funding prints every {iv:g} h", flush=True)
+                t = last + 1
+            F = pd.DataFrame([(int(x["time"]), float(x["fundingRate"])) for x in fr], columns=["ts", "rate"])
+            _write_pair(fp, ff, hl_kline_frame(c, mult), F.drop_duplicates("ts").sort_values("ts"),
+                        f"{b:<8} hyperliquid: {coin}")
+        binance_one(b, "USDT", int(pd.Timestamp("2023-01-01").value // 1_000_000))
+    return 0
+
+
+def _write_pair(fp: Path, ff: Path, K: pd.DataFrame, F: pd.DataFrame, tag: str) -> None:
+    if not len(K):
+        print(f"   {tag}: no candles")
+        return
+    now = int(pd.Timestamp.now(tz="UTC").value // 1_000_000)
+    for what, X in (("candles", K), ("funding", F)):
+        if len(X) and int(X.ts.iloc[-1]) < now - 13 * HOUR:
+            print(f"   {tag}: {what} stop at {pd.Timestamp(int(X.ts.iloc[-1]), unit='ms'):%Y-%m-%d %H:%M} (delisted, or the "
+                  f"API refused; rerun this coin with --overwrite)")
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    K.to_csv(fp, index=False)
+    F.to_csv(ff, index=False)
+    iv = float(np.median(np.diff(F.ts.to_numpy()))) / HOUR if len(F) > 2 else np.nan
+    f0 = f"from {pd.Timestamp(int(F.ts.iloc[0]), unit='ms'):%Y-%m-%d}" if len(F) else "none"
+    print(f"   {tag}, {len(K):,} hours from {pd.Timestamp(int(K.ts.iloc[0]), unit='ms'):%Y-%m-%d}, {len(F):,} funding "
+          f"prints {f0}, every {iv:.3g} h", flush=True)
+
+
+# ── Hyperliquid (network) ─────────────────────────────────────────────────────────────────────────────────────
+HL_API = "https://api.hyperliquid.xyz/info"
+
+
+def _post(url: str, body: dict, fatal: bool = True, tries: int = 3):
+    import json
+    import time
+    import urllib.request
+    for k in range(tries):
+        try:
+            req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                         headers={"Content-Type": "application/json", "User-Agent": "carryrisk/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode())
+        except Exception as err:                               # noqa: BLE001
+            if k == tries - 1:
+                if fatal:
+                    raise SystemExit(f"POST {url} {body.get('type')} failed: {type(err).__name__}: {err}")
+                return None
+            time.sleep(5 * (k + 1))
+    return None
+
+
+def _hl_base(name: str) -> tuple[str, float]:
+    """kPEPE -> (PEPE, 1000): Hyperliquid quotes some coins per 1,000 units."""
+    import re
+    m = re.match(r"^k([A-Z0-9].*)$", str(name))
+    return (m.group(1).upper(), 1000.0) if m else (str(name).upper(), 1.0)
+
+
+def parse_hl(mc) -> pd.DataFrame:
+    """metaAndAssetCtxs -> every listed perp: open interest and 24 h volume ($), current rate per 8 h (bp)."""
+    if not isinstance(mc, list) or len(mc) < 2:
+        return pd.DataFrame(columns=["base", "hl_coin", "hl_mult", "hl_px", "hl_oi_musd", "hl_turnover_musd",
+                                     "hl_rate_bp8h"])
+    rows = []
+    for u, c in zip(mc[0].get("universe", []), mc[1]):
+        if u.get("isDelisted"):
+            continue
+        base, mult = _hl_base(u.get("name", ""))
+        px = _f(c.get("markPx"))
+        rows.append({"base": base, "hl_coin": u.get("name"), "hl_mult": mult, "hl_px": px,
+                     "hl_oi_musd": _f(c.get("openInterest")) * px / 1e6, "hl_turnover_musd": _f(c.get("dayNtlVlm")) / 1e6,
+                     "hl_rate_bp8h": 8 * 1e4 * _f(c.get("funding"))})
+    return pd.DataFrame(rows)
+
+
+def hl_kline_frame(rows: list, mult: float = 1.0) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame(columns=["ts", "close", "vol"])
+    df = pd.DataFrame([(int(r["t"]), float(r["c"]) / mult, float(r["v"]) * mult) for r in rows],
+                      columns=["ts", "close", "vol"])
+    return df.drop_duplicates("ts").sort_values("ts")
+
+
+# ── spread: funding alone, over the whole funding history (no prices needed) ──────────────────────────────────
+def spread_table(root: Path, lag: str, lead: str, bases: list[str], since: str = "") -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Per pair: what a short on `lag` / long on `lead` collects in funding, % a year of notional; and the daily
+    series per pair (fraction of notional)."""
+    rows, cols = [], {}
+    for b in bases:
+        fG, fL = _read(root / lag / f"{b}_funding.csv.gz", "rate"), _read(root / lead / f"{b}_funding.csv.gz", "rate")
+        if since:
+            fG, fL = fG[fG.index >= pd.Timestamp(since)], fL[fL.index >= pd.Timestamp(since)]
+        if len(fG) < 10 or len(fL) < 10:
+            continue
+        lo = max(fG.index.min(), fL.index.min()).floor("h")
+        hi = min(fG.index.max(), fL.index.max()).floor("h")
+        if hi - lo < pd.Timedelta(days=30):
+            continue
+        grid = pd.date_range(lo, hi, freq="h")
+        pg, pl = _paid(fG, grid) * 1e-4, _paid(fL, grid) * 1e-4
+        x = pd.Series(pg - pl, index=grid)
+        d = x.groupby(x.index.floor("D")).sum()
+        cols[b] = d
+        yrs = len(grid) / 8760
+        rec = x.index >= hi - pd.Timedelta(days=365)
+        r30 = d.rolling(30).sum().dropna()
+        rows.append({"pair": b, "from": f"{lo:%Y-%m}", "years": yrs, f"{lag} pays a short %/yr": 100 * pg.sum() / yrs,
+                     f"{lead} costs a long %/yr": 100 * pl.sum() / yrs, "spread%/yr": 100 * x.sum() / yrs,
+                     "last365d%/yr": 100 * x[rec].sum() / (rec.sum() / 8760) if rec.sum() > 24 * 90 else np.nan,
+                     "worst_30d%": 100 * r30.min() if len(r30) else np.nan,
+                     "30d windows > 0 %": 100 * float((r30 > 0).mean()) if len(r30) else np.nan})
+    P = pd.DataFrame(rows).set_index("pair") if rows else pd.DataFrame()
+    return P, pd.DataFrame(cols)
+
+
+def cmd_spread(a) -> int:
+    _fmt()
+    root = Path(a.data).expanduser()
+    have = lambda v: {p.name.split("_funding")[0] for p in (root / v).glob("*_funding.csv.gz")}   # noqa: E731
+    bases = [x.strip() for x in a.symbols.split(",") if x.strip()] or sorted(have(a.lagger) & have(a.leader))
+    P, D = spread_table(root, a.lagger, a.leader, bases, a.since)
+    if not len(P):
+        raise SystemExit(f"no funding files on both {a.lagger} and {a.leader} under {root}")
+    book = D.mean(axis=1, skipna=True)
+    print(f"SPREAD  funding only: short {a.lagger}, long {a.leader}, {len(P)} pairs, {D.index[0]:%Y-%m-%d} .. "
+          f"{D.index[-1]:%Y-%m-%d}; % of notional per leg; no price gap and no costs (`book` and `margin` add them "
+          f"where both venues have hourly prices).")
+    print("\n1. the book (equal notional across the pairs with funding on both venues that day)")
+    print(pd.DataFrame({"funding spread": _stats(book)}).T.to_string())
+    print("\n2. by year")
+    print(pd.DataFrame({"%/yr": 100 * book.groupby(book.index.year).mean() * 365,
+                        "pairs": D.notna().sum(axis=1).groupby(D.index.year).mean()}).to_string())
+    print("\n3. by pair (lowest spread first)")
+    print(P.sort_values("spread%/yr").to_string())
+    _save(a, f"spread_{a.lagger}_{a.leader}", P)
     return 0
 
 
@@ -1585,6 +1819,28 @@ def cmd_selftest(a) -> int:
     oks.append((f"fetch parsing: 1000PEPEUSDC -> PEPE x{mp['PEPE'][1]:g}, close {kf.close.iloc[0]:.1e}, traded "
                 f"${kf.close.iloc[0] * kf.vol.iloc[0]:.0f} (expect 1.2e-05, 60); duplicates dropped", ok9))
 
+    # 10) Hyperliquid parsing and the funding-only spread: kPEPE is 1,000 PEPE; 1 bp per 8 h against 0 = 10.95%/yr
+    hp = parse_hl([{"universe": [{"name": "kPEPE"}, {"name": "OLD", "isDelisted": True}]},
+                   [{"funding": "0.0000125", "openInterest": "1e9", "markPx": "0.01", "dayNtlVlm": "2e7"},
+                    {"funding": "0", "openInterest": "0", "markPx": "1", "dayNtlVlm": "0"}]])
+    hk = hl_kline_frame([{"t": 1700000000000, "c": "12", "v": "5"}], hp.hl_mult.iloc[0] if len(hp) else 1.0)
+    sp, _ = spread_table(root, "lag", "lead", ["AAA", "BBB"])
+    ok10 = (len(hp) == 1 and hp.base.iloc[0] == "PEPE" and abs(hp.hl_oi_musd.iloc[0] - 10) < 1e-9
+            and abs(hp.hl_rate_bp8h.iloc[0] - 1) < 1e-9 and abs(hk.close.iloc[0] - 0.012) < 1e-12
+            and abs(hk.close.iloc[0] * hk.vol.iloc[0] - 60) < 1e-9 and abs(sp["spread%/yr"].iloc[0] - 10.95) < 0.05)
+    oks.append((f"Hyperliquid kPEPE -> {hp.base.iloc[0]}, OI ${hp.hl_oi_musd.iloc[0]:.0f}M, rate "
+                f"{hp.hl_rate_bp8h.iloc[0]:.2f} bp/8h; funding-only spread {sp['spread%/yr'].iloc[0]:.2f}%/yr "
+                f"(expect PEPE, 10, 1.00; 10.95)", ok10))
+
+    # 11) the replay splits its growth into funding, price and costs: flat prices, 1 bp per 8 h, 2x pooled
+    ns.data = str(root)
+    rf = run_margin(load_book(ns), 2, 24, 2, 0.01, 0.01, 3e-4, 0.0, 0.0, cross=True)
+    lg = 100 * np.log(1 + rf["cap%/yr"] / 100)
+    sm = rf["fund_cap%/yr"] + rf["price_cap%/yr"] - rf["costs_cap%/yr"]
+    oks.append((f"replay attribution: funding {rf['fund_cap%/yr']:.2f} + price {rf['price_cap%/yr']:.2f} - costs "
+                f"{rf['costs_cap%/yr']:.2f} = {sm:.2f}%/yr vs log growth {lg:.2f} (expect equal; funding near 10.9)",
+                abs(sm - lg) < 0.05 and abs(rf["price_cap%/yr"]) < 1e-9 and 10.0 < rf["fund_cap%/yr"] < 11.0))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -1595,7 +1851,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("book", "margin", "stress", "exits", "size", "capacity", "universe", "fetch", "selftest"):
+    for name in ("book", "margin", "stress", "exits", "size", "capacity", "universe", "fetch", "spread", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread")
         p.add_argument("--lagger", default="htx", help="venue holding the shorts")
@@ -1653,12 +1909,15 @@ def main() -> int:
                                                              "turnover (0 = all)")
         p.add_argument("--dump", default="", help="universe: folder for the raw API responses")
         p.add_argument("--quote", default="both", choices=["both", "USDT", "USDC"], help="fetch: which Binance perps")
+        p.add_argument("--venue", default="binance", choices=["binance", "hyperliquid"], help="fetch: which venue")
+        p.add_argument("--hl-top", type=int, default=30, help="universe/fetch: Hyperliquid coins by open interest")
         p.add_argument("--overwrite", action="store_true", help="fetch: replace files already on disk")
     a = ap.parse_args()
     if a.out in ("", "none"):
         a.out = ""
     return {"book": cmd_book, "margin": cmd_margin, "stress": cmd_stress, "exits": cmd_exits, "size": cmd_size,
-            "capacity": cmd_capacity, "universe": cmd_universe, "fetch": cmd_fetch, "selftest": cmd_selftest}[a.cmd](a)
+            "capacity": cmd_capacity, "universe": cmd_universe, "fetch": cmd_fetch, "spread": cmd_spread,
+            "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
