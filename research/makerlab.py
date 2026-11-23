@@ -511,10 +511,19 @@ def cmd_entry(a) -> int:
 IMPACT_BUCKETS = [0.0, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, np.inf]
 
 
-def flow_windows(E: dict, w_us: int) -> dict:
+def load_mids(qpath: Path, clock: str = "local") -> tuple[np.ndarray, np.ndarray]:
+    """Only the quotes of one day: time (us) and mid."""
+    tc = "local_timestamp" if clock == "local" else "timestamp"
+    q = pd.read_csv(qpath, usecols=[tc, "ask_price", "bid_price"])
+    q = q[(q.bid_price > 0) & (q.ask_price > q.bid_price)].sort_values(tc, kind="stable")
+    return q[tc].to_numpy(np.int64), ((q.bid_price + q.ask_price) / 2).to_numpy(float)
+
+
+def flow_windows(E: dict, w_us: int, hedge: tuple | None = None) -> dict:
     """Back-to-back windows of w_us over the day: net taker flow Q ($, buys minus sells), the mid's return over the
     window and over the next window of the same length, and the day's traded value ($, scaled to 24 h) and daily
-    volatility (5-minute mid returns x sqrt 288)."""
+    volatility (5-minute mid returns x sqrt 288). hedge = (times, mids) of the same coin on another venue: its returns
+    over the same windows (rh, rh_next; NaN without it)."""
     tq = E["kind"] == 0
     tt, sd, px, am = E["t"][tq], E["f1"][tq], E["f2"][tq], E["f3"][tq]
     usd = px * am
@@ -534,7 +543,16 @@ def flow_windows(E: dict, w_us: int) -> dict:
     cs = np.concatenate([[0.0], np.cumsum(sd * usd)])
     Q = cs[np.searchsorted(tt, st + w_us, side="left")] - cs[np.searchsorted(tt, st, side="left")]
     m0, m1, m2 = mid_at(st), mid_at(st + w_us), mid_at(st + 2 * w_us)
-    return {"Q": Q, "r": (m1 - m0) / m0, "r_next": (m2 - m1) / m0, "V": V, "sig": sig_d}
+    rh = rhn = np.full(len(st), np.nan)
+    if hedge is not None and len(hedge[0]) > 2:
+        ht, hm = hedge
+
+        def h_at(T):
+            j = np.searchsorted(ht, T, side="right") - 1
+            return np.where(j >= 0, hm[np.clip(j, 0, len(hm) - 1)], np.nan)
+        h0, h1, h2 = h_at(st), h_at(st + w_us), h_at(st + 2 * w_us)
+        rh, rhn = (h1 - h0) / h0, (h2 - h1) / h0
+    return {"Q": Q, "r": (m1 - m0) / m0, "r_next": (m2 - m1) / m0, "V": V, "sig": sig_d, "rh": rh, "rh_next": rhn}
 
 
 def fit_y(q_over_v: np.ndarray, move_over_sig: np.ndarray) -> tuple[float, float]:
@@ -548,6 +566,22 @@ def fit_y(q_over_v: np.ndarray, move_over_sig: np.ndarray) -> tuple[float, float
         return np.nan, np.nan
     b = float((x * y).sum() / sxx)
     return b, float(np.sqrt(((y - b * x) ** 2).sum() / (len(x) - 1) / sxx))
+
+
+def fit_local(q_over_v: np.ndarray, r_over_sig: np.ndarray, rh_over_sig: np.ndarray) -> tuple[float, float, float, float]:
+    """r / sigma = Y x sign(Q) sqrt(|Q| / V) + beta x (hedge venue's return / sigma), least squares through the origin:
+    Y = how far this venue's price moves with its own net flow beyond what the other venue did at the same time. Returns
+    Y, its standard error, beta, its standard error."""
+    x1 = np.sign(q_over_v) * np.sqrt(np.abs(q_over_v))
+    ok = np.isfinite(x1) & np.isfinite(r_over_sig) & np.isfinite(rh_over_sig)
+    X = np.column_stack([x1[ok], rh_over_sig[ok]])
+    y = r_over_sig[ok]
+    if len(y) < 5:
+        return np.nan, np.nan, np.nan, np.nan
+    b, *_ = np.linalg.lstsq(X, y, rcond=None)
+    res = y - X @ b
+    cov = np.linalg.pinv(X.T @ X) * float(res @ res) / (len(y) - 2)
+    return float(b[0]), float(np.sqrt(cov[0, 0])), float(b[1]), float(np.sqrt(cov[1, 1]))
 
 
 def cmd_impact(a) -> int:
@@ -564,18 +598,28 @@ def cmd_impact(a) -> int:
           f"uninformed order of the same size usually moves the price less; the flows of many traders also offset. A "
           f"reference for carryrisk's Y, not a measurement of our own orders.", flush=True)
     rows = []
+    root = Path(a.data).expanduser()
     for v, base, day, qp, tp in files:
         E = load_day(qp, tp, a.clock)
         if E["n_quotes"] < 1000:
             continue
+        H, note = None, ""
+        if a.hedge and v != a.hedge:
+            hp = root / a.hedge / "quotes" / f"{day}_{SYMBOL.get(a.hedge, lambda s: s)(base)}.csv.gz"
+            if hp.exists():
+                H = load_mids(hp, a.clock)
+                note = f", {a.hedge} mids {len(H[0]):,}"
+            else:
+                note = f", no {a.hedge} quotes that day"
         for w in wins:
-            F = flow_windows(E, int(w * 60e6))
+            F = flow_windows(E, int(w * 60e6), H)
             if not F or not np.isfinite(F["sig"]) or F["V"] <= 0:
                 continue
             rows.append(pd.DataFrame({"venue": v, "sym": base, "day": day, "win_min": w, "Q": F["Q"], "V": F["V"],
-                                      "sig": F["sig"], "r": F["r"], "r_next": F["r_next"]}))
-        print(f"   {v} {base} {day}: {E['n_trades']:,} trades", flush=True)
-        del E
+                                      "sig": F["sig"], "r": F["r"], "r_next": F["r_next"], "rh": F["rh"],
+                                      "rh_next": F["rh_next"]}))
+        print(f"   {v} {base} {day}: {E['n_trades']:,} trades{note}", flush=True)
+        del E, H
     if not rows:
         raise SystemExit("nothing to report")
     Z = pd.concat(rows, ignore_index=True)
@@ -618,6 +662,36 @@ def cmd_impact(a) -> int:
         print(f"   {v:>16} {w:>5g} min: Y {y:5.2f} +- {e:.2f}")
     print("   carryrisk positions at $0.25-5M of capital are about 0.5-10% of a day's Hyperliquid volume per pair, worked "
           "over hours: read the 60-240 min rows at 0.3-3%.")
+    Lz = Z[Z.rh.notna()].copy()
+    if len(Lz):
+        print(f"\n5. LOCAL impact: the same, net of what {a.hedge} did in the same window. A hedged pair (short here, "
+              f"long on {a.hedge}) does not pay for moves both venues make together; it pays for this venue moving "
+              f"against the other one while it trades. Fit: r/sigma = Y x sign(Q) sqrt(|Q|/V) + beta x r_{a.hedge}/sigma.")
+        LF = Lz.groupby(["venue", "win_min"]).apply(
+            lambda d: pd.Series(dict(zip(["Y local", "+-", "beta", "beta +-"],
+                                         fit_local(d.qv.to_numpy(), (d.r / d.sig).to_numpy(),
+                                                   (d.rh / d.sig).to_numpy())))), include_groups=False).reset_index()
+        print(LF.to_string(index=False))
+        bmap = {(r.venue, r.win_min): r.beta for r in LF.itertuples()}
+        bb = np.array([bmap.get((v, w), np.nan) for v, w in zip(Lz.venue, Lz.win_min)])
+        Lz["move_bp"] = 1e4 * Lz.s * (Lz.r - bb * Lz.rh)
+        Lz["next_bp"] = 1e4 * Lz.s * (Lz.r_next - bb * Lz.rh_next)
+        LB = Lz.groupby(["venue", "win_min", "bucket"], observed=True).apply(summ, include_groups=False).reset_index()
+        print(f"\n   by size of the net flow: this venue's move beyond beta x {a.hedge}'s (kept % = how much of that gap "
+              f"is still open one window later)")
+        print(LB.to_string(index=False))
+        LP = Lz.groupby(["venue", "sym", "win_min"]).apply(
+            lambda d: fit_local(d.qv.to_numpy(), (d.r / d.sig).to_numpy(), (d.rh / d.sig).to_numpy())[0],
+            include_groups=False).unstack("win_min")
+        LP.columns = [f"Y local {c:g} min" for c in LP.columns]
+        print("\n   Y local per symbol")
+        print(LP.to_string())
+        print("   carryrisk --impact for the hedged book: the local Y at 60-240 min (the Binance leg's own impact is "
+              "small next to it: its volume is 10-30 times larger)")
+        if a.out:
+            out = Path(a.out).expanduser()
+            out.mkdir(parents=True, exist_ok=True)
+            LB.to_csv(out / "makerlab_impact_local.csv", index=False)
     if a.out:
         out = Path(a.out).expanduser()
         out.mkdir(parents=True, exist_ok=True)
@@ -708,6 +782,20 @@ def cmd_selftest(a) -> int:
     y9 = fit_y(qv9, 0.3 * np.sign(qv9) * np.sqrt(np.abs(qv9)))[0]
     oks.append((f"square-root fit: Y {y9:.3f} (expect 0.300)", abs(y9 - 0.3) < 1e-12))
 
+    # 10) with a hedge venue whose mid goes 200 -> 204 in the first window: its return there is +2%
+    F10 = flow_windows(_synth(ev), 60 * S, (np.array([0, 30 * S, 150 * S], np.int64), np.array([200.0, 204.0, 204.0])))
+    oks.append((f"hedge venue over the same windows: {100 * F10['rh'][0]:+.2f}%, next {100 * F10['rh_next'][0]:+.2f}% "
+                f"(expect +2.00%, +0.00%)", abs(F10["rh"][0] - 0.02) < 1e-12 and abs(F10["rh_next"][0]) < 1e-12))
+
+    # 11) local fit: moves = 0.2 x own flow term + 1.0 x the other venue's move, exactly: recovers 0.2 and 1.0
+    rng = np.random.default_rng(1)
+    qv11 = rng.normal(0, 0.01, 400)
+    rh11 = rng.normal(0, 0.05, 400)
+    y11 = 0.2 * np.sign(qv11) * np.sqrt(np.abs(qv11)) + 1.0 * rh11
+    Y11, _, b11, _ = fit_local(qv11, y11, rh11)
+    oks.append((f"local fit: Y {Y11:.3f}, beta {b11:.3f} (expect 0.200, 1.000)", abs(Y11 - 0.2) < 1e-9 and
+                abs(b11 - 1.0) < 1e-9))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -741,6 +829,8 @@ def main() -> int:
         p.add_argument("--every-min", type=float, default=15.0, help="entry: minutes between starts")
         p.add_argument("--latency-ms", type=float, default=50.0, help="entry: order latency")
         p.add_argument("--windows-min", default="5,15,60,240", help="impact: window lengths, minutes")
+        p.add_argument("--hedge", default="binance-futures", help="impact: venue whose same-window move is taken out "
+                                                                  "(the hedge leg); '' = off")
         p.add_argument("--out", default="~/hma_data/makerlab")
     a = ap.parse_args()
     if a.out in ("", "none"):
