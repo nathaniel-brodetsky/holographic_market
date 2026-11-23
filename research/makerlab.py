@@ -69,10 +69,12 @@ def load_day(qpath: Path, tpath: Path, clock: str = "local") -> dict:
     tc = "local_timestamp" if clock == "local" else "timestamp"
     q = pd.read_csv(qpath, usecols=[tc, "ask_amount", "ask_price", "bid_price", "bid_amount"])
     q = q[(q.bid_price > 0) & (q.ask_price > q.bid_price) & (q.bid_amount > 0) & (q.ask_amount > 0)]
-    tr = pd.read_csv(tpath, usecols=[tc, "side", "price", "amount"])
-    tr = tr[(tr.price > 0) & (tr.amount > 0)]
-    sd = np.where(tr.side.astype(str).str.lower().str.startswith("b"), 1.0,
-                  np.where(tr.side.astype(str).str.lower().str.startswith("s"), -1.0, 0.0))
+    tr = pd.read_csv(tpath, usecols=[tc, "side", "price", "amount"], dtype={"side": "category"})   # a string column
+    tr = tr[(tr.price > 0) & (tr.amount > 0)]                     # of 10M+ trades would take gigabytes
+    cats = [str(c).lower() for c in tr.side.cat.categories]
+    sign = np.array([1.0 if c.startswith("b") else -1.0 if c.startswith("s") else 0.0 for c in cats] + [0.0])
+    codes = tr.side.cat.codes.to_numpy()
+    sd = sign[np.where(codes < 0, len(cats), codes)]
     n_q, n_t = len(q), len(tr)
     t = np.concatenate([tr[tc].to_numpy(np.int64), q[tc].to_numpy(np.int64)])
     kind = np.concatenate([np.zeros(n_t, np.int8), np.ones(n_q, np.int8)])
@@ -373,8 +375,11 @@ def cmd_fills(a) -> int:
           f"{a.cancel_ahead:g}, filter signal: {sdesc}, clock {a.clock}. "
           f"markout = mid h s later vs the fill, bp in our favour; net = markout - maker fee.", flush=True)
     for v, base, day, qp, tp in files:
+        print(f"   {v} {base} {day}: loading {qp.stat().st_size / 1e6 + tp.stat().st_size / 1e6:,.0f} MB ...", end="",
+              flush=True)
         E = load_day(qp, tp, a.clock)
         if E["n_quotes"] < 1000:
+            print(" too few quotes, skipped")
             continue
         qt, qm, spr = mids(E)
         sig = imb_signal(E) if a.signal == "imb" else ofi_signal(E, int(a.window_ms * 1000), use_trades=a.with_trades)
@@ -411,8 +416,9 @@ def cmd_fills(a) -> int:
                             x.std() > 0 else np.nan
                 row["n"] = nfill
                 rows.append(row)
-        print(f"   {v} {base} {day}: {E['n_quotes']:,} quotes, {E['n_trades']:,} trades, median spread "
+        print(f"\r   {v} {base} {day}: {E['n_quotes']:,} quotes, {E['n_trades']:,} trades, median spread "
               f"{np.median(spr):.2f} bp", flush=True)
+        del E, sig
     Z = pd.DataFrame(rows)
     if not len(Z):
         raise SystemExit("nothing to report")
