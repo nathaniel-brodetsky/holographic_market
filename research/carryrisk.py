@@ -710,6 +710,46 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
             "_eq": e, "_thin": (B["grid"][tgm], B["grid"][tlm])}
 
 
+def cap_weights(w: np.ndarray, cap: float) -> np.ndarray:
+    """The replay's cap on one pair's share, in plain numpy: the excess goes to the uncapped pairs in proportion."""
+    w = w.astype(float).copy()
+    if cap <= 0:
+        return w
+    for _ in range(60):
+        over = w > cap
+        exc = float((w[over] - cap).sum())
+        w[over] = cap
+        free = (w > 0) & (w < cap)
+        if exc <= 1e-12 or w[free].sum() <= 0:
+            break
+        w[free] += exc * w[free] / w[free].sum()
+    return w
+
+
+def investable(B: dict, W: np.ndarray | None, wcap: float, resize_h: int, cap_days: float) -> np.ndarray:
+    """At every scheduled reset: the largest notional per leg the book can carry while each held pair stays within
+    cap_days of its traded value on the lagger (trailing 30 days), given the weights. $M per reset."""
+    act = B["act"]
+    T, n = act.shape
+    t0 = int(np.argmax(act.any(axis=1)))
+    cs = np.vstack([np.zeros((1, n)), np.cumsum(np.nan_to_num(B["VG"]), axis=0)])
+    out = []
+    for t in range(t0, T, max(resize_h, 1)):
+        live = act[t] & ((W[t] > 0) if W is not None else True)
+        if not live.any():
+            continue
+        w = np.where(live, W[t] if W is not None else 1.0, 0.0)
+        w = cap_weights(w / w.sum(), wcap)
+        span = min(t, 720)
+        if span < 24:
+            continue
+        cap = cap_days * (cs[t] - cs[t - span]) / (span / 24)
+        ok = (w > 0) & (cap > 0)
+        if ok.any():
+            out.append(float(np.min(cap[ok] / w[ok])) / 1e6)
+    return np.array(out)
+
+
 def margin_weights(a, B: dict) -> np.ndarray | None:
     """--weights equal | volume | sqrtvol: each pair's share at a reset, from its traded value on the lagger over the
     previous 30 days (past data only)."""
@@ -782,6 +822,15 @@ def cmd_margin(a) -> int:
                       f"{best['maxDD_cap%']:.1f}%, thinnest margin {min(best[mg], best[ml]):.1f}% of notional")
             else:
                 print(f"   {tag}: no tested setting passes")
+    inv = investable(B, W, a.max_weight, a.resize_h, a.cap_days)
+    fk = (splits[0], a.focus_lev, a.focus_rebalance_h, a.focus_delay_h, a.focus_trigger)
+    if len(inv) and fk in keep:
+        med = float(np.median(inv))
+        rc = keep[fk]["cap%/yr"]
+        print(f"\n   how big: with these weights, every held pair within {a.cap_days:g} day of its traded value on "
+              f"{B['lagger']} (last 30 d): median {med:,.1f} $M of notional per leg over the resets (10th pct "
+              f"{np.percentile(inv, 10):,.1f}, latest {inv[-1]:,.1f}); at {a.focus_lev:g}x that is {2 * med / a.focus_lev:,.1f} "
+              f"$M of capital and, at {rc:.1f}%/yr, about {rc / 100 * 2 * med / a.focus_lev:,.2f} $M a year")
     for sp in splits:
         focus = (sp, a.focus_lev, a.focus_rebalance_h, a.focus_delay_h, a.focus_trigger)
         if focus not in keep:
@@ -2214,6 +2263,11 @@ def cmd_selftest(a) -> int:
     oks.append((f"weights: funding on capital at 2x, equal {weq:.2f}, 3:1 {w75:.2f}, 3:1 capped at 60% {w60:.2f} (expect "
                 f"ratios 0.5 : 0.75 : 0.6)", abs(w75 / weq - 1.5) < 0.02 and abs(w60 / weq - 1.2) < 0.02))
 
+    # 17) size estimate: two pairs, equal weights, each trades $2,400M a day: within a quarter day each holds $600M, so
+    #     the book carries $1,200M per leg
+    inv17 = investable(B16, None, 0.0, 720, 0.25)
+    oks.append((f"size estimate: {inv17[-1]:,.0f} $M per leg (expect 1,200)", len(inv17) > 0 and abs(inv17[-1] - 1200) < 1e-6))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -2235,6 +2289,8 @@ def main() -> int:
         p.add_argument("--weights", default="equal", choices=["equal", "volume", "sqrtvol"],
                        help="margin: notional per pair at a reset: equal, or by the lagger's traded value over the "
                             "previous 30 days (or its square root)")
+        p.add_argument("--cap-days", type=float, default=0.25, help="margin: a pair's position stays within this many "
+                                                                    "days of its traded value (for the size estimate)")
         p.add_argument("--max-weight", type=float, default=0.0, help="margin: one pair's largest share of the book, "
                                                                      "e.g. 0.15 (0 = no cap)")
         p.add_argument("--rotate", default="", help="book/margin/capacity: LOOKBACK_D,HOLD_D,TOP[,KEEP], e.g. 30,7,0.5,"
