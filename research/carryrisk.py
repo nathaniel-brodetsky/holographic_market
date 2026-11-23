@@ -357,12 +357,13 @@ def cmd_book(a) -> int:
 # ── margin: venue-account replay ──────────────────────────────────────────────────────────────────────────────────
 @njit(cache=True)
 def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band, split,
-            cross, W, wcap):
+            cross, W, wcap, LEV):
     """Hour-by-hour replay of the static book on two cross-margin accounts (lagger G: shorts, leader L: longs).
     Every R hours equity is moved so the lagger holds `split` of it and the leader the rest (no trading); a transfer leaves at once and arrives D hours
     later. Positions are reset to lev x equity/2 per venue, equal notional per trading pair, every RZ hours, or sooner
     when either venue's notional has drifted above lev x (1 + band) x equity/2. trig > 0: when an account's
     equity falls below trig x maintenance, the other venue sends half the difference at once (arrives after D).
+    LEV [hours]: the leverage applied at a reset in that hour (constant, or scaled by recent volatility).
     W [hours, pairs]: raw weight of each pair at a reset (notional split in proportion among the trading pairs); wcap > 0
     caps one pair's share of the book (what a capped pair cannot take is spread over the others, or left uninvested).
     cross = 1: both legs sit in one margin account (a prime broker or a unified account margining both venues): no
@@ -607,7 +608,7 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
             resize = t - flat_t >= reentry_h and hG == nG_ and hL == nL_
             even = False
         elif t >= t0 and not resize and (NG + NL) > 0.0:
-            cap_n = lev * (1.0 + band) * tot / 2.0
+            cap_n = LEV[t] * (1.0 + band) * tot / 2.0
             nG = 0.0
             nL = 0.0
             for i in range(n):
@@ -647,8 +648,8 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
                             if 0.0 < wn[i] < wcap:
                                 wn[i] += exc * wn[i] / free
                 for i in range(n):
-                    tgtG = -lev * tot / 2.0 * wn[i] / lastG[i] if wn[i] > 0.0 else 0.0
-                    tgtL = lev * tot / 2.0 * wn[i] / lastL[i] if wn[i] > 0.0 else 0.0
+                    tgtG = -LEV[t] * tot / 2.0 * wn[i] / lastG[i] if wn[i] > 0.0 else 0.0
+                    tgtL = LEV[t] * tot / 2.0 * wn[i] / lastL[i] if wn[i] > 0.0 else 0.0
                     if act[t, i] or uG[i] != 0.0:
                         c = cost * abs(tgtG - uG[i]) * lastG[i]
                         EG -= c
@@ -686,21 +687,25 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
 
 def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost: float, trig: float, wick: float,
                reentry_h: int = 24, naked_h: int = 1, resize_h: int = 720, band: float = 0.25,
-               split: float = 0.5, cross: bool = False, W: np.ndarray | None = None, wcap: float = 0.0) -> dict:
+               split: float = 0.5, cross: bool = False, W: np.ndarray | None = None, wcap: float = 0.0,
+               LEV: np.ndarray | None = None) -> dict:
     act = B["act"]
     t0 = int(np.argmax(act.any(axis=1)))
     if W is None:
         W = np.ones(act.shape)
+    if LEV is None:
+        LEV = np.full(act.shape[0], float(lev))
     eq, rgm, rlm, et, ev, paid, tgm, tlm, fs, ps, cs = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R),
                                                    int(D), mmr, fee, cost, trig, wick, t0, int(reentry_h),
                                                    int(naked_h), int(resize_h), float(band), float(split),
                                                    int(bool(cross)), np.ascontiguousarray(W, dtype=np.float64),
-                                                   float(wcap))
+                                                   float(wcap), np.ascontiguousarray(LEV, dtype=np.float64))
     e = pd.Series(eq[t0:], index=B["grid"][t0:])
     yrs = len(e) / 8760
     dd = e / e.cummax() - 1
     g_end = e.iloc[-1] / 1.0                                  # from the starting capital, before the entry costs
-    return {"liq_" + B["lagger"]: int((ev == 0).sum()), "liq_" + B["leader"]: int((ev == 1).sum()),
+    return {"lev_mean": float(np.mean(LEV[t0:])), "liq_" + B["lagger"]: int((ev == 0).sum()),
+            "liq_" + B["leader"]: int((ev == 1).sum()),
             "liq_pooled": int((ev == 2).sum()),
             "liq/yr": len(ev) / yrs, "min_margin_" + B["lagger"] + "%": 100 * rgm if rgm < 1e8 else np.nan,
             "min_margin_" + B["leader"] + "%": 100 * rlm if rlm < 1e8 else np.nan,
@@ -750,6 +755,22 @@ def investable(B: dict, W: np.ndarray | None, wcap: float, resize_h: int, cap_da
     return np.array(out)
 
 
+def dyn_leverage(bG: np.ndarray, bL: np.ndarray, lev: float, lmin: float, lmax: float, win_h: int = 72,
+                 warm_h: int = 720) -> np.ndarray:
+    """Leverage per hour = lev x (typical volatility / recent volatility), clipped to [lmin, lmax]. Recent = std of the
+    hourly basket return over the previous win_h hours, the worse of the two venues' sides; typical = the median of that
+    over all earlier hours (past only). Before warm_h hours of history: lev."""
+    T = len(bG)
+    sG = pd.Series(bG).rolling(win_h, min_periods=win_h // 2).std().shift(1)
+    sL = pd.Series(bL).rolling(win_h, min_periods=win_h // 2).std().shift(1)
+    sig = np.fmax(sG.to_numpy(), sL.to_numpy())
+    med = pd.Series(sig).expanding(min_periods=warm_h).median().shift(1).to_numpy()
+    out = np.full(T, float(lev))
+    ok = np.isfinite(sig) & np.isfinite(med) & (sig > 0)
+    out[ok] = np.clip(lev * med[ok] / sig[ok], lmin, lmax)
+    return out
+
+
 def margin_weights(a, B: dict) -> np.ndarray | None:
     """--weights equal | volume | sqrtvol: each pair's share at a reset, from its traded value on the lagger over the
     previous 30 days (past data only)."""
@@ -787,6 +808,12 @@ def cmd_margin(a) -> int:
           f"default takes.\n   fund / price / costs = each hour's funding, price P&L and trading costs over that hour's "
           f"equity, per year (they add up to the log growth, before liquidation fees)." + ("\n   CROSS: both legs in one margin account (prime broker / unified account): "
                                "rebalance, delay, trigger and split do not apply." if a.cross else ""))
+    dyn = [float(x) for x in a.lev_dyn.split(",")] if a.lev_dyn else None
+    if dyn:
+        Rr = pair_returns(B)
+        bG, bL = _book_hourly(Rr["rG"], Rr["a2"]), _book_hourly(Rr["rL"], Rr["a2"])
+        print(f"DYNAMIC LEVERAGE  at each reset: lev x (typical / last-72-h volatility of each venue's side of the book), "
+              f"between {dyn[0]:g}x and {dyn[1]:g}x; lev_mean = the average applied")
     rows, keep = [], {}
     for sp in splits:
         for L in levs:
@@ -794,7 +821,8 @@ def cmd_margin(a) -> int:
                 for D in Ds:
                     for tr in trigs:
                         r = run_margin(B, L, R, D, mmr, fee, cost, tr, wick, a.reentry_h, a.naked_h, a.resize_h,
-                                       a.band, sp, a.cross, W, a.max_weight)
+                                       a.band, sp, a.cross, W, a.max_weight,
+                                       dyn_leverage(bG, bL, L, dyn[0], dyn[1]) if dyn else None)
                         keep[(sp, L, R, D, tr)] = r
                         rows.append({"split": sp, "lev": L, "rebalance_h": R, "delay_h": D, "trigger": tr,
                                      **{k: v for k, v in r.items() if not k.startswith("_")}})
@@ -2268,6 +2296,13 @@ def cmd_selftest(a) -> int:
     inv17 = investable(B16, None, 0.0, 720, 0.25)
     oks.append((f"size estimate: {inv17[-1]:,.0f} $M per leg (expect 1,200)", len(inv17) > 0 and abs(inv17[-1] - 1200) < 1e-6))
 
+    # 18) dynamic leverage: 2,000 calm hours (+-1%), then 300 at +-2%: by the end the recent volatility is twice the
+    #     typical, so 4x becomes 2x
+    rr = np.where(np.arange(2300) % 2 == 0, 1.0, -1.0) * np.where(np.arange(2300) < 2000, 0.01, 0.02)
+    lv = dyn_leverage(rr, rr * 0.5, 4.0, 1.0, 8.0)
+    oks.append((f"dynamic leverage: calm {lv[1900]:.2f}x, after the volatility doubles {lv[2290]:.2f}x (expect 4, 2)",
+                abs(lv[1900] - 4) < 0.05 and abs(lv[2290] - 2) < 0.1))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -2289,6 +2324,8 @@ def main() -> int:
         p.add_argument("--weights", default="equal", choices=["equal", "volume", "sqrtvol"],
                        help="margin: notional per pair at a reset: equal, or by the lagger's traded value over the "
                             "previous 30 days (or its square root)")
+        p.add_argument("--lev-dyn", default="", help="margin: LMIN,LMAX: leverage scaled down when the book's recent "
+                                                     "volatility is above its past median and up when below")
         p.add_argument("--cap-days", type=float, default=0.25, help="margin: a pair's position stays within this many "
                                                                     "days of its traded value (for the size estimate)")
         p.add_argument("--max-weight", type=float, default=0.0, help="margin: one pair's largest share of the book, "
