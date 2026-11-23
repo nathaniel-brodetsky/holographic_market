@@ -114,8 +114,10 @@ def load_book(a) -> dict:
             continue
         pG = pG.groupby(pG.index.floor("h")).last()
         pL = pL.groupby(pL.index.floor("h")).last()
+        vG = _read(root / a.lagger / f"{b}_perp1h.csv.gz", "vol")
+        vG = (vG.groupby(vG.index.floor("h")).sum() * pG).dropna() if len(vG) else pd.Series(dtype=float)
         raw[b] = (pG, pL, _read(root / a.lagger / f"{b}_funding.csv.gz", "rate"),
-                  _read(root / a.leader / f"{b}_funding.csv.gz", "rate"))
+                  _read(root / a.leader / f"{b}_funding.csv.gz", "rate"), vG)
     if not raw:
         raise SystemExit(f"no pairs {a.lagger}/{a.leader} under {root}: run fundspread.py download first")
     lo = min(max(v[0].index.min(), v[1].index.min()) for v in raw.values())
@@ -127,10 +129,12 @@ def load_book(a) -> dict:
     grid = pd.date_range(lo.floor("h"), hi.floor("h"), freq="h")
     T, n = len(grid), len(raw)
     PG, PL, payG, payL = (np.full((T, n), np.nan), np.full((T, n), np.nan), np.zeros((T, n)), np.zeros((T, n)))
+    VG = np.zeros((T, n))
     act = np.zeros((T, n), bool)
     names = list(raw)
     for i, b in enumerate(names):
-        pG, pL, fG, fL = raw[b]
+        pG, pL, fG, fL, vG = raw[b]
+        VG[:, i] = vG.reindex(grid).fillna(0.0).to_numpy() if len(vG) else 0.0
         g, l_ = pG.reindex(grid), pL.reindex(grid)
         act[:, i] = g.notna().to_numpy() & l_.notna().to_numpy()
         PG[:, i] = g.ffill(limit=2).to_numpy()
@@ -138,7 +142,7 @@ def load_book(a) -> dict:
         payG[:, i] = _paid(fG, grid)
         payL[:, i] = _paid(fL, grid)
     act &= np.isfinite(PG) & np.isfinite(PL)
-    return {"grid": grid, "names": names, "PG": PG, "PL": PL, "payG": payG, "payL": payL, "act": act,
+    return {"grid": grid, "names": names, "PG": PG, "PL": PL, "payG": payG, "payL": payL, "act": act, "VG": VG,
             "lagger": a.lagger, "leader": a.leader}
 
 
@@ -353,12 +357,14 @@ def cmd_book(a) -> int:
 # ── margin: venue-account replay ──────────────────────────────────────────────────────────────────────────────────
 @njit(cache=True)
 def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, reentry_h, naked_h, RZ, band, split,
-            cross):
+            cross, W, wcap):
     """Hour-by-hour replay of the static book on two cross-margin accounts (lagger G: shorts, leader L: longs).
     Every R hours equity is moved so the lagger holds `split` of it and the leader the rest (no trading); a transfer leaves at once and arrives D hours
     later. Positions are reset to lev x equity/2 per venue, equal notional per trading pair, every RZ hours, or sooner
     when either venue's notional has drifted above lev x (1 + band) x equity/2. trig > 0: when an account's
     equity falls below trig x maintenance, the other venue sends half the difference at once (arrives after D).
+    W [hours, pairs]: raw weight of each pair at a reset (notional split in proportion among the trading pairs); wcap > 0
+    caps one pair's share of the book (what a capped pair cannot take is spread over the others, or left uninvested).
     cross = 1: both legs sit in one margin account (a prime broker or a unified account margining both venues): no
     transfers, and the book is liquidated only when the pooled equity falls below maintenance on both legs.
     A liquidated account loses its positions and fee x notional (its equity cannot go below zero); the other venue's
@@ -615,14 +621,34 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
             dead = True
         if resize and naked == 0 and not dead:
             k = 0
+            sw = 0.0
             for i in range(n):
-                if act[t, i]:
+                if act[t, i] and W[t, i] > 0.0:
                     k += 1
+                    sw += W[t, i]
             if k > 0:
-                per = lev * tot / 2.0 / k
+                wn = np.zeros(n)
                 for i in range(n):
-                    tgtG = -per / lastG[i] if act[t, i] else 0.0
-                    tgtL = per / lastL[i] if act[t, i] else 0.0
+                    if act[t, i] and W[t, i] > 0.0:
+                        wn[i] = W[t, i] / sw
+                if wcap > 0.0:
+                    for _ in range(60):
+                        exc = 0.0
+                        free = 0.0
+                        for i in range(n):
+                            if wn[i] > wcap:
+                                exc += wn[i] - wcap
+                                wn[i] = wcap
+                            elif 0.0 < wn[i] < wcap:
+                                free += wn[i]
+                        if exc <= 1e-12 or free <= 0.0:
+                            break
+                        for i in range(n):
+                            if 0.0 < wn[i] < wcap:
+                                wn[i] += exc * wn[i] / free
+                for i in range(n):
+                    tgtG = -lev * tot / 2.0 * wn[i] / lastG[i] if wn[i] > 0.0 else 0.0
+                    tgtL = lev * tot / 2.0 * wn[i] / lastL[i] if wn[i] > 0.0 else 0.0
                     if act[t, i] or uG[i] != 0.0:
                         c = cost * abs(tgtG - uG[i]) * lastG[i]
                         EG -= c
@@ -660,13 +686,16 @@ def _replay(PG, PL, payG, payL, act, lev, R, D, mmr, fee, cost, trig, wick, t0, 
 
 def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost: float, trig: float, wick: float,
                reentry_h: int = 24, naked_h: int = 1, resize_h: int = 720, band: float = 0.25,
-               split: float = 0.5, cross: bool = False) -> dict:
+               split: float = 0.5, cross: bool = False, W: np.ndarray | None = None, wcap: float = 0.0) -> dict:
     act = B["act"]
     t0 = int(np.argmax(act.any(axis=1)))
+    if W is None:
+        W = np.ones(act.shape)
     eq, rgm, rlm, et, ev, paid, tgm, tlm, fs, ps, cs = _replay(B["PG"], B["PL"], B["payG"], B["payL"], act, float(lev), int(R),
                                                    int(D), mmr, fee, cost, trig, wick, t0, int(reentry_h),
                                                    int(naked_h), int(resize_h), float(band), float(split),
-                                                   int(bool(cross)))
+                                                   int(bool(cross)), np.ascontiguousarray(W, dtype=np.float64),
+                                                   float(wcap))
     e = pd.Series(eq[t0:], index=B["grid"][t0:])
     yrs = len(e) / 8760
     dd = e / e.cummax() - 1
@@ -681,9 +710,25 @@ def run_margin(B: dict, lev: float, R: int, D: int, mmr: float, fee: float, cost
             "_eq": e, "_thin": (B["grid"][tgm], B["grid"][tlm])}
 
 
+def margin_weights(a, B: dict) -> np.ndarray | None:
+    """--weights equal | volume | sqrtvol: each pair's share at a reset, from its traded value on the lagger over the
+    previous 30 days (past data only)."""
+    if a.weights == "equal":
+        return None
+    T = len(B["grid"])
+    cs = np.vstack([np.zeros((1, B["VG"].shape[1])), np.cumsum(np.nan_to_num(B["VG"]), axis=0)])
+    idx = np.arange(T)
+    W = cs[idx] - cs[np.maximum(idx - 720, 0)]
+    return np.sqrt(np.maximum(W, 0.0)) if a.weights == "sqrtvol" else np.maximum(W, 0.0)
+
+
 def cmd_margin(a) -> int:
     _fmt()
     B, every, info = _apply_rotate(a, load_book(a))
+    W = margin_weights(a, B)
+    if a.weights != "equal" or a.max_weight > 0:
+        desc = "equal" if a.weights == "equal" else f"{a.weights} of the traded value on {B['lagger']} over the previous 30 d"
+        print(f"WEIGHTS  {desc}" + (f"; one pair at most {100 * a.max_weight:g}% of the book" if a.max_weight > 0 else ""))
     if info is not None:
         a.resize_h = 24 * info["hd"]                           # positions are reset at every re-ranking
     levs = [float(x) for x in a.lev.split(",")]
@@ -709,7 +754,7 @@ def cmd_margin(a) -> int:
                 for D in Ds:
                     for tr in trigs:
                         r = run_margin(B, L, R, D, mmr, fee, cost, tr, wick, a.reentry_h, a.naked_h, a.resize_h,
-                                       a.band, sp, a.cross)
+                                       a.band, sp, a.cross, W, a.max_weight)
                         keep[(sp, L, R, D, tr)] = r
                         rows.append({"split": sp, "lev": L, "rebalance_h": R, "delay_h": D, "trigger": tr,
                                      **{k: v for k, v in r.items() if not k.startswith("_")}})
@@ -717,7 +762,7 @@ def cmd_margin(a) -> int:
     print(M.to_string(index=False))
     if info is not None:
         ref = run_margin(every, a.focus_lev, a.focus_rebalance_h, a.focus_delay_h, mmr, fee, cost, a.focus_trigger, wick,
-                         a.reentry_h, a.naked_h, 720, a.band, splits[0], a.cross)
+                         a.reentry_h, a.naked_h, 720, a.band, splits[0], a.cross, margin_weights(a, every), a.max_weight)
         print(f"   every pair over the same hours, {a.focus_lev:g}x, even out every {a.focus_rebalance_h} h, delay "
               f"{a.focus_delay_h} h, split {splits[0]:g}: {ref['cap%/yr']:.2f}%/yr on capital, max DD "
               f"{ref['maxDD_cap%']:.2f}%, liquidations {len(ref['_events'])}")
@@ -2158,6 +2203,17 @@ def cmd_selftest(a) -> int:
     oks.append((f"rotation buffer: without {sorted(p0)}, with keep 3 {sorted(p1)} (expect [A, C], [A, B])",
                 sorted(p0) == ["A", "C"] and sorted(p1) == ["A", "B"]))
 
+    # 16) weights: AAA earns 1 bp per 8 h, BBB nothing; AAA weighted 3:1 holds 75% of the book, capped at 60% holds 60%
+    ns16 = argparse.Namespace(lagger="lag", leader="lead", symbols="", since="", until="", data=str(root14))
+    B16 = load_book(ns16)
+    W16 = np.ones(B16["act"].shape)
+    W16[:, B16["names"].index("AAA")] = 3.0
+    w75 = run_margin(B16, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True, W=W16)["fund_cap%/yr"]
+    w60 = run_margin(B16, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True, W=W16, wcap=0.6)["fund_cap%/yr"]
+    weq = run_margin(B16, 2, 24, 2, 0.01, 0.01, 0.0, 0.0, 0.0, cross=True)["fund_cap%/yr"]
+    oks.append((f"weights: funding on capital at 2x, equal {weq:.2f}, 3:1 {w75:.2f}, 3:1 capped at 60% {w60:.2f} (expect "
+                f"ratios 0.5 : 0.75 : 0.6)", abs(w75 / weq - 1.5) < 0.02 and abs(w60 / weq - 1.2) < 0.02))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -2176,6 +2232,11 @@ def main() -> int:
         p.add_argument("--leader", default="binance", help="venue holding the longs")
         p.add_argument("--symbols", default="", help="base assets; default: every one with files on both venues")
         p.add_argument("--exclude", default="", help="base assets to leave out, e.g. HYPE,BTC")
+        p.add_argument("--weights", default="equal", choices=["equal", "volume", "sqrtvol"],
+                       help="margin: notional per pair at a reset: equal, or by the lagger's traded value over the "
+                            "previous 30 days (or its square root)")
+        p.add_argument("--max-weight", type=float, default=0.0, help="margin: one pair's largest share of the book, "
+                                                                     "e.g. 0.15 (0 = no cap)")
         p.add_argument("--rotate", default="", help="book/margin/capacity: LOOKBACK_D,HOLD_D,TOP[,KEEP], e.g. 30,7,0.5,"
                                                     "0.75: hold the best TOP share by recent funding spread; a held "
                                                     "pair stays while in the best KEEP share")
