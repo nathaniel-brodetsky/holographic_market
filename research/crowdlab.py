@@ -16,7 +16,8 @@ made of and how it sits next to the carry and trend books.
             7. market impact by capital
             8. next to the carry and trend books: correlation and three-book blends
   checks    9. the book as traded: positions that drift inside the week instead of weights fixed every day
-            10. where its funding comes from: by coin, by the coin's age, by how extreme the funding was
+            10. where its money comes from, dev and held out: by coin, by the coin's age, by how extreme the
+                funding was, with the market impact each slice pays
             11. risk limits that leave the picks alone (trim a drifted position, close a losing one), for reading
   selftest  synthetic data with known answers, and a small fake binance-data folder read by both loaders
 
@@ -353,14 +354,18 @@ def trailing_sum(a: np.ndarray, L: int) -> np.ndarray:
     return trailing_mean(np.nan_to_num(a), L) * L
 
 
-def impact_cost(held: np.ndarray, sig: np.ndarray, vol: np.ndarray, capital: float, Y: float) -> np.ndarray:
+def impact_matrix(held: np.ndarray, sig: np.ndarray, vol: np.ndarray, capital: float, Y: float) -> np.ndarray:
     """Square-root impact, as carryrisk: each coin's net trade between days (all tranches netted) pays
-    Y x its daily volatility x sqrt(trade $ / its daily traded value $), as a share of capital, on the day after."""
+    Y x its daily volatility x sqrt(trade $ / its daily traded value $), as a share of capital, on the day after;
+    days x coins."""
     trade = np.abs(np.diff(held, axis=0, prepend=held[:1]))
     dollars = trade * capital
     with np.errstate(invalid="ignore", divide="ignore"):
-        c = Y * sig * np.sqrt(np.where(vol > 0, dollars / vol, np.nan)) * trade
-    return np.nansum(c, axis=1)
+        return Y * sig * np.sqrt(np.where(vol > 0, dollars / vol, np.nan)) * trade
+
+
+def impact_cost(held: np.ndarray, sig: np.ndarray, vol: np.ndarray, capital: float, Y: float) -> np.ndarray:
+    return np.nansum(impact_matrix(held, sig, vol, capital, Y), axis=1)
 
 
 # ── next to our books ──────────────────────────────────────────────────────────────────────────────────────────
@@ -549,47 +554,64 @@ def cmd_checks(a) -> int:
     print("   worst squeezes with drifting positions (one short coin, 7 days, % of capital):")
     print(worst_coin_weeks(bh["pc"] + bh["fc"], bh["expo"] < 0, P, start).to_string(index=False))
 
-    # 10. where the funding comes from
+    # 10. where the money comes from, on both periods
     lst = listing_dates(root, P.syms)
-    p0, p1 = a.hold_from, a.to
-    i0, i1 = P.dates.index(p0), P.dates.index(p1) + 1
-    yrs = (i1 - i0) / 365
-    fc, pc, ex = bh["fc"][i0:i1], bh["pc"][i0:i1], bh["expo"][i0:i1]
-    tot_f = fc.sum()
-    per = pd.DataFrame({"coin": P.syms, "listed": [lst[s] for s in P.syms],
-                        "funding %/yr": 100 * fc.sum(axis=0) / yrs, "price %/yr": 100 * pc.sum(axis=0) / yrs,
-                        "days held": (ex != 0).sum(axis=0),
-                        "mostly": np.where(ex.sum(axis=0) > 0, "long", np.where(ex.sum(axis=0) < 0, "short", "")),
-                        "mean |funding| bp/day when held": [1e4 * np.nanmean(np.abs(P.fund[i0:i1, j][ex[:, j] != 0]))
-                                                           if (ex[:, j] != 0).any() else np.nan for j in range(len(P.syms))]})
-    per["total %/yr"] = per["funding %/yr"] + per["price %/yr"]
-    per = per[per["days held"] > 0].sort_values("funding %/yr", ascending=False)
-    earned = per["funding %/yr"].clip(lower=0).sum()
-    print(f"\n10. where the funding comes from, held-out years {p0} .. {p1}, drifting book: {100 * tot_f / yrs:.1f}%/yr "
-          f"net of funding from {len(per)} coins ({earned:.1f}%/yr earned on the coins that paid us, "
-          f"{per['funding %/yr'].clip(upper=0).sum():.1f}%/yr paid on the rest); of what was earned the top 5 coins "
-          f"brought {100 * per['funding %/yr'].head(5).sum() / earned:.0f}%, the top 10 "
-          f"{100 * per['funding %/yr'].head(10).sum() / earned:.0f}%")
-    show = per.head(12).copy()
-    show["listed"] = [f"{t:%Y-%m-%d}" if pd.notna(t) else "?" for t in show["listed"]]
-    print(show.to_string(index=False))
-    days = pd.DatetimeIndex(P.dates[i0:i1])
-    age = np.array([[(d - lst[s]).days if pd.notna(lst[s]) else 10_000 for s in P.syms] for d in days])
-    fday = np.abs(P.fund[i0:i1])
-    brows = []
-    for lab, msk in (("listed under 90 days", age < 90), ("90 days to 1 year", (age >= 90) & (age < 365)),
-                     ("over 1 year", age >= 365)):
-        brows.append({"coins by age at the day": lab, "share of gross exposure %": 100 * np.abs(ex[msk]).sum() / np.abs(ex).sum(),
-                      "funding %/yr": 100 * fc[msk].sum() / yrs, "price %/yr": 100 * pc[msk].sum() / yrs,
-                      "total %/yr": 100 * (fc[msk].sum() + pc[msk].sum()) / yrs})
-    print(pd.DataFrame(brows).to_string(index=False))
-    frows = []
-    for lab, msk in (("under 5 bp a day", fday < 5e-4), ("5-25 bp a day", (fday >= 5e-4) & (fday < 25e-4)),
-                     ("over 25 bp a day", fday >= 25e-4)):
-        frows.append({"coin-days by |funding|": lab, "share of gross exposure %": 100 * np.abs(ex[msk]).sum() / np.abs(ex).sum(),
-                      "funding %/yr": 100 * fc[msk].sum() / yrs, "price %/yr": 100 * pc[msk].sum() / yrs})
-    print(pd.DataFrame(frows).to_string(index=False))
-    per.to_csv(out / "crowd_funding_by_coin.csv", index=False)
+    lr = np.log(P.close / np.vstack([np.full((1, P.close.shape[1]), np.nan), P.close[:-1]]))
+    sig = pd.DataFrame(lr).rolling(30, min_periods=20).std().to_numpy()
+    vol = trailing_mean(P.qvol, 30)
+    sig_p = np.vstack([np.full((1, sig.shape[1]), np.nan), sig[:-1]])
+    vol_p = np.vstack([np.full((1, vol.shape[1]), np.nan), vol[:-1]])
+    imp = impact_matrix(base["held"], sig_p, vol_p, 10e6, 0.5)      # the fixed-weight book's trades, $10M, Y 0.5
+    print("\n10. where the money comes from (drifting book): by coin, by the coin's age on the day (days since its "
+          "first daily bar as a USD-M perpetual), and by how extreme that day's funding was. impact %/yr = what market "
+          "impact at $10M (Y 0.5) costs that slice, on top of the 9 bp")
+    per_all = []
+    for pname, (p0, p1) in (("dev", (a.dev_from, a.dev_to)), ("held out", (a.hold_from, a.to))):
+        i0, i1 = P.dates.index(p0), P.dates.index(p1) + 1
+        yrs = (i1 - i0) / 365
+        fc, pc, ex, im = bh["fc"][i0:i1], bh["pc"][i0:i1], bh["expo"][i0:i1], imp[i0:i1]
+        per = pd.DataFrame({"coin": P.syms, "listed": [lst[s_] for s_ in P.syms],
+                            "funding %/yr": 100 * fc.sum(axis=0) / yrs, "price %/yr": 100 * pc.sum(axis=0) / yrs,
+                            "days held": (ex != 0).sum(axis=0),
+                            "mostly": np.where(ex.sum(axis=0) > 0, "long", np.where(ex.sum(axis=0) < 0, "short", "")),
+                            "mean |funding| bp/day when held": [1e4 * np.nanmean(np.abs(P.fund[i0:i1, j][ex[:, j] != 0]))
+                                                               if (ex[:, j] != 0).any() else np.nan
+                                                               for j in range(len(P.syms))]})
+        per["total %/yr"] = per["funding %/yr"] + per["price %/yr"]
+        per = per[per["days held"] > 0]
+        tot = per["total %/yr"].sum()
+        earned = per["funding %/yr"].clip(lower=0).sum()
+        byf = per.sort_values("funding %/yr", ascending=False)
+        byt = per.sort_values("total %/yr", ascending=False)
+        print(f"\n   {pname} {p0} .. {p1}: price + funding {tot:.1f}%/yr (before costs) from {len(per)} coins. Funding "
+              f"{per['funding %/yr'].sum():.1f}%/yr net, {earned:.1f} earned; the top 5 coins by funding brought "
+              f"{100 * byf['funding %/yr'].head(5).sum() / earned:.0f}% of what was earned. The top coin by total "
+              f"({byt['coin'].iloc[0]}) brought {byt['total %/yr'].iloc[0]:.1f}%/yr = "
+              f"{100 * byt['total %/yr'].iloc[0] / tot:.0f}% of the total; the top 5 {100 * byt['total %/yr'].head(5).sum() / tot:.0f}%; "
+              f"the worst 5 {byt['total %/yr'].tail(5).sum():.1f}%/yr")
+        show = byt.head(10).copy()
+        show["listed"] = [f"{t:%Y-%m-%d}" if pd.notna(t) else "?" for t in show["listed"]]
+        print(show.to_string(index=False))
+        days = pd.DatetimeIndex(P.dates[i0:i1])
+        age = np.array([[(d - lst[s_]).days if pd.notna(lst[s_]) else 10_000 for s_ in P.syms] for d in days])
+        fday = np.abs(P.fund[i0:i1])
+        gx = np.abs(ex).sum()
+        for title, groups in (("coins by age on the day", (("listed under 90 days", age < 90),
+                                                           ("90 days to 1 year", (age >= 90) & (age < 365)),
+                                                           ("over 1 year", age >= 365))),
+                              ("coin-days by |funding|", (("under 5 bp a day", fday < 5e-4),
+                                                          ("5-25 bp a day", (fday >= 5e-4) & (fday < 25e-4)),
+                                                          ("over 25 bp a day", fday >= 25e-4)))):
+            rows = []
+            for lab, msk in groups:
+                rows.append({title: lab, "share of gross exposure %": 100 * np.abs(ex[msk]).sum() / gx,
+                             "funding %/yr": 100 * fc[msk].sum() / yrs, "price %/yr": 100 * pc[msk].sum() / yrs,
+                             "total %/yr": 100 * (fc[msk].sum() + pc[msk].sum()) / yrs,
+                             "impact %/yr at $10M": -100 * np.nansum(im[msk]) / yrs})
+            print(pd.DataFrame(rows).to_string(index=False))
+        per.insert(0, "period", pname)
+        per_all.append(per)
+    pd.concat(per_all).to_csv(out / "crowd_money_by_coin.csv", index=False)
 
     # 11. risk limits
     print("\n11. risk limits on the drifting book, the picks untouched: trim a position back to N x its size at the "
