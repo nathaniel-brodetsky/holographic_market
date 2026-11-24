@@ -230,16 +230,22 @@ def blend_table(rc: pd.Series, rt: pd.Series, shares: list[float]) -> pd.DataFra
 def cmd_blend(a) -> int:
     _fmt()
     root = Path(a.data).expanduser()
-    cf = Path(a.carry_file).expanduser()
-    if not cf.exists():
-        raise SystemExit(f"{cf} not found: run carryrisk margin --capital-musd ... first (it saves the frontier's equity)")
-    E = pd.read_csv(cf, index_col=0, parse_dates=True)
-    col = a.carry_col or E.columns[0]
-    if col not in E.columns:
-        raise SystemExit(f"no column {col} in {cf}: {', '.join(E.columns)}")
-    ce = E[col].dropna()
-    rc = ce.groupby(ce.index.floor("D")).last().pct_change().dropna()
     D = load_daily(root, _universe(a, root), a.since, a.min_days)
+    if a.carry_const is not None:                              # a stand-in carry book: a constant return every day
+        days = D["P"].index
+        rc = pd.Series((1 + a.carry_const / 100) ** (1 / 365) - 1, index=days[1:])
+        col, cf = f"constant {a.carry_const:g}%/yr", Path("(none)")
+    else:
+        cf = Path(a.carry_file).expanduser()
+        if not cf.exists():
+            raise SystemExit(f"{cf} not found: run carryrisk margin --capital-musd ... first (it saves the frontier's "
+                             f"equity), or pass --carry-const")
+        E = pd.read_csv(cf, index_col=0, parse_dates=True)
+        col = a.carry_col or E.columns[0]
+        if col not in E.columns:
+            raise SystemExit(f"no column {col} in {cf}: {', '.join(E.columns)}")
+        ce = E[col].dropna()
+        rc = ce.groupby(ce.index.floor("D")).last().pct_change().dropna()
     lbs = _lb_sets(a.lookbacks)[0]
     shares = [float(x) for x in a.shares.split(",")]
     print(f"BLEND  carry = {col} from {cf.name} ({rc.index[0]:%Y-%m-%d} .. {rc.index[-1]:%Y-%m-%d}); trend = lookbacks "
@@ -249,13 +255,18 @@ def cmd_blend(a) -> int:
     for vt in (float(x) / 100 for x in a.vol_targets.split(",")):
         rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w)["ret"]
         J = pd.concat([rc, rt], axis=1).dropna()
-        corr = J.corr().iloc[0, 1] if len(J) > 30 else np.nan
+        corr = J.corr().iloc[0, 1] if len(J) > 30 and J.iloc[:, 0].std() > 0 else np.nan
+        sw, sa = stats(J.iloc[:, 1]), stats(rt)
+        print(f"\n   trend alone at {100 * vt:g}% vol: over the blend's days Sharpe {sw.get('sharpe', np.nan):.2f}, "
+              f"{sw.get('%/yr', np.nan):.1f}%/yr, max DD {sw.get('maxDD%', np.nan):.1f}%; over its whole history "
+              f"({rt.index[0]:%Y-%m-%d} ..) Sharpe {sa.get('sharpe', np.nan):.2f}, {sa.get('%/yr', np.nan):.1f}%/yr, max DD "
+              f"{sa.get('maxDD%', np.nan):.1f}%")
         bad = J.iloc[:, 1] <= J.iloc[:, 1].quantile(0.05)
         T = blend_table(rc, rt, shares)
         T.insert(0, "trend vol%", 100 * vt)
         out_rows.append(T)
-        print(f"\n   trend at {100 * vt:g}% vol: daily correlation with carry {corr:+.2f}; on the trend book's worst 5% "
-              f"of days the carry book made {100 * J.iloc[:, 0][bad].mean():+.3f}% a day on average")
+        print(f"   daily correlation with carry {corr:+.2f}; on the trend book's worst 5% of days the carry book made "
+              f"{100 * J.iloc[:, 0][bad].mean():+.3f}% a day on average")
     B = pd.concat(out_rows, ignore_index=True)
     print("\n1. every split")
     print(B.to_string(index=False))
@@ -356,6 +367,9 @@ def main() -> int:
         p.add_argument("--max-w", type=float, default=0.5, help="largest weight in one coin, x capital")
         p.add_argument("--carry-file", default="~/hma_data/carryrisk/margin_curve_equity.csv")
         p.add_argument("--carry-col", default="", help="blend: which carry run (default: the first column)")
+        p.add_argument("--carry-const", type=float, default=None, help="blend: instead of the file, a carry book that "
+                                                                       "earns this %% a year every day (to reach back "
+                                                                       "before the carry history starts)")
         p.add_argument("--shares", default="0,0.25,0.5,0.6,0.7,0.8,0.9,1", help="blend: capital shares in carry")
         p.add_argument("--out", default="~/hma_data/trendlab")
     a = ap.parse_args()
