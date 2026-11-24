@@ -89,6 +89,29 @@ def signals(P: pd.DataFrame, lookbacks: list[int], vol_span: int = 60, min_hist:
     return S, sd * np.sqrt(365)
 
 
+MODES = {"ls": "long/short", "lo": "long only", "ls50": "shorts at half size (crypto drifts up)",
+         "xs": "relative: each coin's signal minus that day's average over the coins (close to market neutral)",
+         "fund": "long/short tilted by funding: a coin whose longs pay a lot is held less long / more short "
+                 "(full tilt 0.5 at 30%/yr over the last 7 d)"}
+
+
+def shape_signal(S: pd.DataFrame, F: pd.DataFrame, mode: str) -> pd.DataFrame:
+    """The variants, all decided before looking at their results (see MODES). F: daily funding paid by a long."""
+    if mode == "ls":
+        return S
+    if mode == "lo":
+        return S.clip(lower=0)
+    if mode == "ls50":
+        return S.where(~(S < 0), S * 0.5)
+    if mode == "xs":
+        return S.sub(S.mean(axis=1, skipna=True), axis=0).clip(-1, 1)
+    if mode == "fund":
+        f7 = F.rolling(7, min_periods=3).sum() * 365 / 7       # funding a long paid over the last 7 days, a year
+        tilt = (f7 / 0.30).clip(-1, 1) * 0.5
+        return (S - tilt.where(S.notna())).clip(-1, 1)
+    raise SystemExit(f"unknown mode {mode}: {', '.join(MODES)}")
+
+
 def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls", cost_bp: float = 5.0,
               max_gross: float = 4.0, max_w: float = 0.5, port_span: int = 60, fast: int = 0) -> dict:
     """Weights set at each day's close from data up to that close, held over the next day. Every coin gets the same
@@ -97,8 +120,7 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     weights are capped. Daily P&L = sum w x (return - funding paid by a long) - cost x |change of weight|."""
     P, F = D["P"], D["F"]
     S, va = signals(P, lookbacks, fast=fast)
-    if mode == "lo":
-        S = S.clip(lower=0)
+    S = shape_signal(S, F, mode)
     raw = (S / va).replace([np.inf, -np.inf], np.nan)
     n = raw.notna().sum(axis=1).replace(0, np.nan)
     raw = raw.div(n, axis=0).fillna(0.0)                       # equal risk, averaged over the coins that trade
@@ -172,6 +194,8 @@ def cmd_backtest(a) -> int:
     sets = _lb_sets(a.lookbacks)
     vts = [float(x) / 100 for x in a.vol_targets.split(",")]
     modes = [x.strip() for x in a.modes.split(",") if x.strip()]
+    print("   modes: " + "; ".join(f"{m} = {MODES.get(m, '?')}" for m in modes) + f". {len(sets) * len(modes) * len(vts)} "
+          f"settings tried: the best first-half Sharpe is flattered by the choice itself, the second half is not.")
     rows, keep = [], {}
     split = None
     for lbs in sets:
@@ -346,6 +370,20 @@ def cmd_selftest(a) -> int:
                 f"{T6.loc[1.0, 'vol%/yr']:.2f} (expect 19.2, 9.6, 0.00)", abs(T6.loc[0.5, "vol%/yr"] * 2 -
                 T6.loc[0.0, "vol%/yr"]) < 1e-6 and T6.loc[1.0, "vol%/yr"] < 1e-9))
 
+    # 8) the variants: ls50 halves the shorts; xs leaves no average signal across the coins; fund lowers the signal of
+    #    a coin whose longs paid 30%/yr (full tilt 0.5) and leaves a coin with no funding alone
+    S8 = pd.DataFrame({"A": [0.6, -0.6], "B": [0.2, -0.2]}, index=days[:2])
+    F8 = pd.DataFrame({"A": [0.30 / 365] * 2, "B": [0.0] * 2}, index=days[:2])
+    h = shape_signal(S8, F8, "ls50")
+    x = shape_signal(S8, F8, "xs")
+    fu = shape_signal(pd.concat([S8] * 5).set_axis(days[:10]), pd.concat([F8] * 5).set_axis(days[:10]), "fund")
+    ok8 = (abs(h.loc[days[1], "A"] + 0.3) < 1e-12 and h.loc[days[0], "A"] == 0.6 and abs(x.sum(axis=1)).max() < 1e-12
+           and abs(fu.iloc[-1]["A"] + 1.0) < 1e-9 and abs(fu.iloc[-2]["A"] - 0.1) < 1e-9
+           and abs(fu.iloc[-1]["B"] + 0.2) < 1e-12)
+    oks.append((f"variants: ls50 short {h.loc[days[1], 'A']:+.2f} (expect -0.30); xs daily sum "
+                f"{abs(x.sum(axis=1)).max():.0e}; fund A long {fu.iloc[-2]['A']:+.2f} (expect +0.10), short "
+                f"{fu.iloc[-1]['A']:+.2f} (expect -1.00, clipped from -1.10)", ok8))
+
     # 7) a fast volatility estimate: after the noise triples, the book's weights shrink sooner with it than without
     Pv = Pm.copy()
     jump = rng.normal(0, 0.09, (100, 12))
@@ -377,7 +415,8 @@ def main() -> int:
         p.add_argument("--lookbacks", default="10,20,40,80;20,40,80,160;40,80,160",
                        help="sets of lookbacks in days, ';' between sets (blend uses the first set)")
         p.add_argument("--vol-targets", default="20,30,40", help="annual volatility targets of the trend book, %%")
-        p.add_argument("--modes", default="ls,lo", help="ls = long/short, lo = long only (blend uses the first)")
+        p.add_argument("--modes", default="ls,lo", help="ls, lo, ls50, xs, fund (see the top of the output); blend "
+                                                        "uses the first")
         p.add_argument("--cost-bp", type=float, default=5.0, help="trading cost per side, bp of the weight changed")
         p.add_argument("--max-gross", type=float, default=4.0)
         p.add_argument("--max-w", type=float, default=0.5, help="largest weight in one coin, x capital")
