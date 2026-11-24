@@ -138,7 +138,7 @@ def shape_signal(S: pd.DataFrame, F: pd.DataFrame, mode: str) -> pd.DataFrame:
 
 def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls", cost_bp: float = 5.0,
               max_gross: float = 4.0, max_w: float = 0.5, port_span: int = 60, fast: int = 0, kind: str = "tsmom",
-              regime: bool = False, rebal: int = 1) -> dict:
+              regime: bool = False, rebal: int = 1, ensemble: list | None = None) -> dict:
     """Weights set at each day's close from data up to that close, held over the next day. Every coin gets the same
     risk (signal / its volatility), averaged over the coins that can trade; the book is scaled so that its own past
     volatility (std of its unscaled daily returns over the last port_span days) hits vol_target; gross and single-coin
@@ -146,7 +146,12 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     regime: a coin other than BTC is held long only while BTC's own signal is up, short only while it is down.
     rebal: weights are changed only every rebal days (held in between)."""
     P, F = D["P"], D["F"]
-    S, va = signals(P, lookbacks, fast=fast, kind=kind)
+    if ensemble:                                               # several signals averaged into one book
+        parts = [signals(P, lb, fast=fast, kind=kd) for kd, lb in ensemble]
+        S = sum(x[0] for x in parts) / len(parts)
+        va = parts[0][1]
+    else:
+        S, va = signals(P, lookbacks, fast=fast, kind=kind)
     S = shape_signal(S, F, mode)
     if regime and "BTC" in S.columns:
         b = S["BTC"]
@@ -213,6 +218,19 @@ def _universe(a, root: Path) -> list[str]:
     return [b for b in want if b in have and b.upper() not in drop]
 
 
+def _ensemble(a) -> list | None:
+    """--ensemble "brk:5,10,20,40;ema:10,20,40,80" -> [("brk", [5, 10, 20, 40]), ("ema", [10, 20, 40, 80])]"""
+    if not getattr(a, "ensemble", ""):
+        return None
+    out = []
+    for part in a.ensemble.split(";"):
+        kd, lb = part.split(":")
+        if kd.strip() not in SIGNALS:
+            raise SystemExit(f"unknown signal {kd} in --ensemble: {', '.join(SIGNALS)}")
+        out.append((kd.strip(), [int(x) for x in lb.split(",") if x.strip()]))
+    return out
+
+
 def _lb_sets(s: str) -> list[list[int]]:
     return [[int(x) for x in part.split(",") if x.strip()] for part in s.split(";") if part.strip()]
 
@@ -230,7 +248,7 @@ def cmd_backtest(a) -> int:
           f"{f'; volatility = the larger of 60 d and {a.fast_span} d' if a.fast_span else ''}.\n"
           f"   Returns on capital, no risk-free rate taken off. Coins: {', '.join(P.columns[:40])}"
           f"{' ...' if P.shape[1] > 40 else ''}")
-    sets = _lb_sets(a.lookbacks)
+    sets = [[0]] if a.ensemble else _lb_sets(a.lookbacks)       # an ensemble carries its own lookbacks
     vts = [float(x) / 100 for x in a.vol_targets.split(",")]
     modes = [x.strip() for x in a.modes.split(",") if x.strip()]
     print("   modes: " + "; ".join(f"{m} = {MODES.get(m, '?')}" for m in modes) + f". {len(sets) * len(modes) * len(vts)} "
@@ -241,13 +259,13 @@ def cmd_backtest(a) -> int:
         for md in modes:
             for vt in vts:
                 R = run_trend(D, lbs, vt, md, a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span, kind=a.signal,
-                              regime=a.regime, rebal=a.rebal_days)
+                              regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a))
                 ret = R["ret"]
                 if split is None and len(ret):
                     split = ret.index[0] + (ret.index[-1] - ret.index[0]) / 2
                 h1, h2 = stats(ret[ret.index < split]), stats(ret[ret.index >= split])
                 yrs = len(ret) / 365
-                key = (",".join(map(str, lbs)), md, vt)
+                key = (a.ensemble if a.ensemble else ",".join(map(str, lbs)), md, vt)
                 keep[key] = R
                 rows.append({"lookbacks": key[0], "mode": md, "vol target%": 100 * vt, **stats(ret),
                              "sharpe 1st half": h1.get("sharpe", np.nan), "sharpe 2nd half": h2.get("sharpe", np.nan),
@@ -404,13 +422,14 @@ def cmd_blend(a) -> int:
         rc = ce.groupby(ce.index.floor("D")).last().pct_change().dropna()
     lbs = _lb_sets(a.lookbacks)[0]
     shares = [float(x) for x in a.shares.split(",")]
-    print(f"BLEND  carry = {col} from {cf.name} ({rc.index[0]:%Y-%m-%d} .. {rc.index[-1]:%Y-%m-%d}); trend = lookbacks "
-          f"{','.join(map(str, lbs))} d, {a.modes.split(',')[0]}, {D['P'].shape[1]} coins. Capital split between the two "
+    tdesc = f"ensemble {a.ensemble}" if a.ensemble else f"{a.signal}, lookbacks {','.join(map(str, lbs))} d"
+    print(f"BLEND  carry = {col} from {cf.name} ({rc.index[0]:%Y-%m-%d} .. {rc.index[-1]:%Y-%m-%d}); trend = "
+          f"{tdesc}, {a.modes.split(',')[0]}, {D['P'].shape[1]} coins. Capital split between the two "
           f"books, each on its own capital, rebalanced daily. Over the days both exist; no risk-free rate taken off.")
     out_rows = []
     for vt in (float(x) / 100 for x in a.vol_targets.split(",")):
         rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span,
-                       kind=a.signal, regime=a.regime, rebal=a.rebal_days)["ret"]
+                       kind=a.signal, regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a))["ret"]
         J = pd.concat([rc, rt], axis=1).dropna()
         corr = J.corr().iloc[0, 1] if len(J) > 30 and J.iloc[:, 0].std() > 0 else np.nan
         sw, sa = stats(J.iloc[:, 1]), stats(rt)
@@ -554,6 +573,16 @@ def cmd_selftest(a) -> int:
     oks.append((f"warm-up: first signal on day {first_sig}, first position on day {first_w} (expect at least 30 days later)",
                 first_w - first_sig >= 30))
 
+    # 14) ensemble: two copies of one signal give that signal's book; brk and ema together sit between the two
+    Wa14 = run_trend(D3, [20, 40], 0.3)["W"]
+    Wb14 = run_trend(D3, [20, 40], 0.3, ensemble=[("tsmom", [20, 40]), ("tsmom", [20, 40])])["W"]
+    Se, _ = signals(D3["P"], [20, 40], kind="brk")
+    Sm, _ = signals(D3["P"], [20, 40], kind="ema")
+    Wc = run_trend(D3, [20, 40], 0.3, ensemble=[("brk", [20, 40]), ("ema", [20, 40])])
+    oks.append(("ensemble: two copies of one signal = that signal's book; a two-signal book trades",
+                np.allclose(Wa14.to_numpy(), Wb14.to_numpy()) and Wc["gross"].mean() > 0 and Se.notna().any().any()
+                and Sm.notna().any().any()))
+
     # 7) a fast volatility estimate: after the noise triples, the book's weights shrink sooner with it than without
     Pv = Pm.copy()
     jump = rng.normal(0, 0.09, (100, 12))
@@ -592,6 +621,9 @@ def main() -> int:
         p.add_argument("--max-w", type=float, default=0.5, help="largest weight in one coin, x capital")
         p.add_argument("--signal", default="tsmom", choices=list(SIGNALS), help="backtest/blend: the signal")
         p.add_argument("--regime", action="store_true", help="backtest/blend: other coins follow BTC's direction")
+        p.add_argument("--ensemble", default="", help="backtest/blend: several signals averaged into one book, e.g. "
+                                                      "\"brk:5,10,20,40;ema:10,20,40,80\" (overrides --signal, "
+                                                      "--lookbacks)")
         p.add_argument("--rebal-days", type=int, default=1, help="backtest/blend: days between trades")
         p.add_argument("--fast-span", type=int, default=0, help="also a fast volatility estimate over this many days; "
                                                                 "sizes use the larger of the two (0 = off), e.g. 10")
