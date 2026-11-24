@@ -19,6 +19,12 @@ end of October). Beyond that, a walk-forward run re-picks the sleeve each quarte
 
   python research/portlab.py selftest
   python research/portlab.py run --data ~/projects/marketlab/binance-data --strategy research/crowd_strategy.py
+  python research/portlab.py wide --data ~/projects/marketlab/binance-data --strategy research/crowd_strategy.py
+
+wide: six families of books instead of two -- trend on the 13 majors, trend on the alts, the crowd book on the 50 most
+traded coins, on the 150 most traded, on the 51st-150th only, and listing age -- each family either its variants
+averaged or its dev-best variant; every subset of families on equal risk, scaled up to 80% volatility (at most --kmax);
+the price of 40-90% a year in drawdown, leverage, and market impact at $0.25M-$10M.
 
 Nothing here sends orders.
 """
@@ -146,16 +152,36 @@ def mix(t: np.ndarray, x: np.ndarray, method, vt: dict, vx: dict) -> np.ndarray:
     return np.where(has_t, t, 0.0) * (1 - w) + np.where(has_x, x, 0.0) * w
 
 
-def scale(raw: np.ndarray, targets) -> np.ndarray:
-    """The sleeve at each volatility target: k = target / its own last-60-day volatility (at most KMAX), paying
-    SCALE_BP on each change of k. Returns days x targets."""
+def scale_k(raw: np.ndarray, tau: float, kmax: float = KMAX) -> tuple[np.ndarray, np.ndarray]:
+    """The sleeve at one volatility target: k = tau / its own last-60-day volatility (at most kmax), paying SCALE_BP on
+    each change of k. Returns (scaled returns, k)."""
     v = trailing_vol(raw[:, None], VOL_L)[:, 0]
-    out = np.empty((len(raw), len(targets)))
-    for i, tau in enumerate(targets):
-        k = np.where(np.isfinite(v) & (v > 0), np.minimum(tau / v, KMAX), 0.0)
-        dk = np.abs(np.diff(k, prepend=0.0))
-        out[:, i] = k * raw - dk * SCALE_BP / 1e4
-    return out
+    k = np.where(np.isfinite(v) & (v > 0), np.minimum(tau / np.where(v > 0, v, 1.0), kmax), 0.0)
+    dk = np.abs(np.diff(k, prepend=0.0))
+    return k * raw - dk * SCALE_BP / 1e4, k
+
+
+def scale(raw: np.ndarray, targets, kmax: float = KMAX) -> np.ndarray:
+    """The sleeve at each volatility target (days x targets)."""
+    return np.column_stack([scale_k(raw, tau, kmax)[0] for tau in targets])
+
+
+def risk_parity(R: np.ndarray, L: int = 120) -> tuple[np.ndarray, np.ndarray]:
+    """Books (columns) on equal risk: weight ~ 1 / the book's volatility over the previous L days, among the books
+    with a return that day; a book without a volatility yet takes the average of the others' (all equal if none has
+    one). Returns (the mixed daily return, the weights)."""
+    has = np.isfinite(R)
+    v = trailing_vol(R, L)
+    inv = np.where(np.isfinite(v) & (v > 0), 1 / np.where(v > 0, v, 1.0), np.nan)
+    with np.errstate(all="ignore"), __import__("warnings").catch_warnings():
+        __import__("warnings").simplefilter("ignore", RuntimeWarning)
+        rowmean = np.nanmean(np.where(has, inv, np.nan), axis=1)
+    inv = np.where(np.isnan(inv), rowmean[:, None], inv)
+    inv = np.where(np.isnan(inv), 1.0, inv)
+    inv = np.where(has, inv, 0.0)
+    tot = inv.sum(axis=1, keepdims=True)
+    w = np.divide(inv, tot, out=np.zeros_like(inv), where=tot > 0)
+    return (w * np.where(has, R, 0.0)).sum(axis=1), w
 
 
 def period_stats(R: np.ndarray) -> dict[str, np.ndarray]:
@@ -416,6 +442,310 @@ def cmd_run(a) -> int:
     return 0
 
 
+# ── wide: more books, more coins, more risk ────────────────────────────────────────────────────────────────────
+WIDE_TARGETS = (0.2, 0.3, 0.4, 0.5, 0.6, 0.8)
+WIDE_SHARES = (0.0, 0.2, 0.4)
+WIDE_CAPS = (0.25e6, 1e6, 3e6, 10e6)
+WIDE_Y = 0.5
+
+
+def trend_rg(D: dict, rebal: int, cost_bp: float = 5.0) -> tuple[pd.Series, pd.Series]:
+    """The trend book (breakout + EMA, half-size shorts, 20% vol, BTC regime) and its gross held over each day."""
+    R = tl.run_trend(D, [0], 0.20, "ls50", cost_bp, 4.0, 0.5, fast=20, regime=True, rebal=rebal,
+                     ensemble=TREND_SIG["brk+ema"], phase="all" if rebal > 1 else "start")
+    ret, g = R["ret"].copy(), R["gross"].shift(1)
+    ret.index = pd.DatetimeIndex(ret.index).normalize()
+    g.index = pd.DatetimeIndex(g.index).normalize()
+    return ret, g.reindex(ret.index)
+
+
+def impact_load(held: np.ndarray, sig_p: np.ndarray, vol_p: np.ndarray, Y: float = WIDE_Y) -> np.ndarray:
+    """Square-root impact of a book's daily trades, per sqrt($) of the book's capital: impact as a share of the book
+    on day t = A_t x sqrt(the book's capital $). (Y x daily vol x sqrt(trade $ / daily volume $) x trade, summed.)"""
+    trade = np.abs(np.diff(held, axis=0, prepend=held[:1]))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        a = Y * sig_p * trade ** 1.5 / np.sqrt(np.where(vol_p > 0, vol_p, np.nan))
+    return np.nansum(np.where(trade > 0, a, 0.0), axis=1)
+
+
+def wide_books(a, days: pd.DatetimeIndex, d0: pd.Timestamp) -> dict:
+    """Families of books, each with its variants: name -> {"ret": DataFrame, "gross": DataFrame, "A": DataFrame or
+    None, "note": str}."""
+    fams = {}
+    t0 = time.time()
+    root_t = Path(a.trend_data).expanduser()
+    have = sorted(p.name.split("_perp1h")[0] for p in root_t.glob("*_perp1h.csv.gz"))
+    not_btc = set(tl.MAJORS.split(",")) - {"BTC"}
+    for fname, syms in (("trend majors", tl.MAJORS.split(",")), ("trend alts", [b for b in have if b not in not_btc])):
+        D = tl.load_daily(root_t, syms, min_days=365, kind="perp")
+        rets, gros = {}, {}
+        for rb in (1, 3, 7):
+            r, g = trend_rg(D, rb)
+            rets[f"{rb}d"], gros[f"{rb}d"] = r.reindex(days), g.reindex(days)
+        fams[fname] = {"ret": pd.DataFrame(rets), "gross": pd.DataFrame(gros), "A": None,
+                       "note": f"{D['P'].shape[1]} coins, trading every 1, 3 or 7 days"}
+        print(f"   {fname}: {D['P'].shape[1]} coins ({time.time() - t0:,.0f} s)", flush=True)
+
+    cs = cl.load_strategy(a.strategy)
+    root = Path(a.data).expanduser()
+    P = cl.load_panel(cs, root, a.dev_from, a.to, 1, Path(a.cache).expanduser(), False)
+    start = P.dates.index(a.dev_from)
+    un, uw = cl.universe(P.close, P.qvol, a.top), cl.universe(P.close, P.qvol, a.top_wide)
+    inus = {"n": un, "w": uw, "m": uw & ~un}
+    lst = cl.listing_dates(root, P.syms)
+    dd = np.array(P.dates, dtype="datetime64[D]")
+    lt = np.array([np.datetime64(lst[x].date(), "D") if pd.notna(lst[x]) else np.datetime64("1990-01-01", "D")
+                   for x in P.syms])
+    ages = (dd[:, None] - lt[None, :]).astype(float)
+    lr = np.log(P.close / np.vstack([np.full((1, P.close.shape[1]), np.nan), P.close[:-1]]))
+    sig = pd.DataFrame(lr).rolling(30, min_periods=20).std().to_numpy()
+    vol = cl.trailing_mean(P.qvol, 30)
+    sig_p = np.vstack([np.full((1, sig.shape[1]), np.nan), sig[:-1]])
+    vol_p = np.vstack([np.full((1, vol.shape[1]), np.nan), vol[:-1]])
+    idx = pd.DatetimeIndex(P.dates[start:]).normalize()
+    specs = [(f"crowd top {a.top}", "n", ("crowd", "crowd + smart")),
+             (f"crowd top {a.top_wide}", "w", ("crowd", "crowd + smart")),
+             (f"crowd {a.top + 1}-{a.top_wide}", "m", ("crowd", "crowd + smart")),
+             ("listing age", "n", ("listing age",))]
+    sigs = {}
+    for tag in sorted({t for _, t, _ in specs}):
+        with __import__("warnings").catch_warnings():
+            __import__("warnings").simplefilter("ignore", RuntimeWarning)
+            S = nl.build_signals(P, inus[tag], ages)
+        sigs[tag] = {k: S[k][1] for k in ("crowd", "crowd + smart", "listing age")}
+    dev_m = (idx >= d0) & (idx <= pd.Timestamp(a.dev_to))
+    for fname, tag, sl in specs:
+        inu = inus[tag]
+        if inu[start:].sum() == 0:
+            print(f"   {fname}: no coins, left out", flush=True)
+            continue
+        rets, gros, As, notes = {}, {}, {}, []
+        for sn in sl:
+            x = sigs[tag][sn]
+            b = cl.book_bh(P, x, start, inu, hold=7, q=0.2, cost_bp=9.0)["net"]
+            sr = cl.stats(pd.Series(b.to_numpy()[dev_m], index=idx[dev_m])).get("sharpe", 0.0)
+            if sr < 0:
+                x = -x
+                notes.append(f"{sn} turned round")
+            for q, h in itertools.product((0.1, 0.2), (7, 14)):
+                R = cl.book_bh(P, x, start, inu, hold=h, q=q, cost_bp=9.0)
+                k = f"{sn}|{q:g}|{h}d"
+                rets[k] = pd.Series(R["net"].to_numpy(), index=idx).reindex(days)
+                gros[k] = pd.Series(np.abs(R["expo"]).sum(axis=1)[start:], index=idx).reindex(days)
+                held = cl.holdings(x, inu, start, h, q)[0]
+                As[k] = pd.Series(impact_load(held, sig_p, vol_p)[start:], index=idx).reindex(days)
+        n_coins = int(np.median(inu[start:].sum(axis=1)))
+        n_read = int(np.median((inu & np.isfinite(sigs[tag][sl[0]]))[start:].sum(axis=1)))
+        if all(np.nanstd(v.to_numpy()) == 0 for v in rets.values()):
+            print(f"   {fname}: never traded (no spread in the signal), left out", flush=True)
+            continue
+        fams[fname] = {"ret": pd.DataFrame(rets), "gross": pd.DataFrame(gros), "A": pd.DataFrame(As),
+                       "note": f"{n_coins} coins in the universe, {n_read} with a reading on a median day; "
+                               f"{', '.join(sl)}; 10 or 20% a side; held 7 or 14 days"
+                               + (f"; {', '.join(notes)} (dev)" if notes else "")}
+        print(f"   {fname}: {n_coins} coins ({time.time() - t0:,.0f} s)", flush=True)
+    return fams
+
+
+def by_year(r: pd.Series) -> dict:
+    g = (1 + r).groupby(r.index.year).prod() - 1
+    return {f"{y}": 100 * v for y, v in g.items()}
+
+
+def worst_month(r: pd.Series) -> float:
+    return 100 * ((1 + r).groupby(r.index.to_period("M")).prod() - 1).min()
+
+
+def cmd_wide(a) -> int:
+    cl._fmt()
+    out = Path(a.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    days = pd.date_range(a.dev_from, a.to, freq="D")
+    d0 = pd.Timestamp(a.dev_from) + pd.Timedelta(days=a.warmup)
+    dev = (days >= d0) & (days <= pd.Timestamp(a.dev_to))
+    hol = (days >= pd.Timestamp(a.hold_from)) & (days <= pd.Timestamp(a.to))
+    print(f"WIDE  more books, more coins, more risk. Chosen on {d0:%Y-%m-%d}..{a.dev_to} (dev), read on "
+          f"{a.hold_from}..{a.to} (held out). Books on equal risk (1 / volatility over 120 days), the mix scaled to a "
+          f"volatility target on its last 60 days, at most {a.kmax:g}x; carry 12%/yr on its share. Building ...",
+          flush=True)
+    fams = wide_books(a, days, d0)
+    names = list(fams)
+
+    print(f"\n1. every book (net of costs and funding; trend at 20% vol, crowd-type books as traded at 1x gross)")
+    rows = []
+    for fn in names:
+        for k, sr in fams[fn]["ret"].items():
+            r = np.nan_to_num(sr.to_numpy())
+            d_, h_ = period_stats(r[dev][:, None]), period_stats(r[hol][:, None])
+            rows.append({"family": fn, "book": k, "sharpe dev": d_["sharpe"][0], "sharpe held out": h_["sharpe"][0],
+                         "%/yr dev": d_["%/yr"][0], "%/yr held out": h_["%/yr"][0], "vol% held out": h_["vol%"][0],
+                         "maxDD% held out": h_["maxDD%"][0]})
+    B = pd.DataFrame(rows)
+    print(B.to_string(index=False))
+    for fn in names:
+        print(f"   {fn}: {fams[fn]['note']}")
+
+    # each family as one book: all its variants averaged ("all"), or the one with the best dev Sharpe ("pick")
+    FB = {"all": {}, "pick": {}}
+    FG = {"all": {}, "pick": {}}
+    FA = {"all": {}, "pick": {}}
+    for fn in names:
+        R, G = fams[fn]["ret"], fams[fn]["gross"]
+        FB["all"][fn], FG["all"][fn] = R.mean(axis=1), G.mean(axis=1)
+        sub = B[B.family == fn]
+        best = sub.loc[sub["sharpe dev"].fillna(-np.inf).idxmax(), "book"]
+        FB["pick"][fn], FG["pick"][fn] = R[best], G[best]
+        if fams[fn]["A"] is not None:
+            # the average of the variants' loads is an upper bound on the averaged book's (square root is concave in
+            # size, and trades that net between variants only lower it)
+            FA["all"][fn] = fams[fn]["A"].mean(axis=1)
+            FA["pick"][fn] = fams[fn]["A"][best]
+        fams[fn]["pick"] = best
+    print(f"\n2. each family as one book: 'all' = its variants averaged (no choice), 'pick' = the variant with the best "
+          f"dev Sharpe")
+    rows = []
+    for mode in ("all", "pick"):
+        for fn in names:
+            r = np.nan_to_num(FB[mode][fn].to_numpy())
+            d_, h_ = period_stats(r[dev][:, None]), period_stats(r[hol][:, None])
+            rows.append({"mode": mode, "family": fn, "variant": fams[fn]["pick"] if mode == "pick" else "all",
+                         "sharpe dev": d_["sharpe"][0], "sharpe held out": h_["sharpe"][0],
+                         "%/yr held out": h_["%/yr"][0], "vol% held out": h_["vol%"][0],
+                         "maxDD% held out": h_["maxDD%"][0]})
+    print(pd.DataFrame(rows).to_string(index=False))
+    C = pd.DataFrame(FB["all"])[hol].corr()
+    print("\n   correlation of the families ('all'), held out:")
+    print(C.to_string())
+
+    # every subset of families on equal risk, at every volatility target
+    nf = len(names)
+    subsets = [tuple(i for i in range(nf) if m >> i & 1) for m in range(1, 2 ** nf)]
+    keys, cols = [], []
+    for mode in ("all", "pick"):
+        M = np.column_stack([FB[mode][fn].to_numpy() for fn in names])
+        for ss in subsets:
+            raw, _ = risk_parity(M[:, ss])
+            for tau in WIDE_TARGETS:
+                keys.append((mode, ss, tau))
+                cols.append(scale_k(raw, tau, a.kmax)[0])
+    S = np.column_stack(cols)
+    del cols
+    cd = (1 + 12 / 100) ** (1 / 365) - 1
+    rows = []
+    for j, (mode, ss, tau) in enumerate(keys):
+        for sh in WIDE_SHARES:
+            r = sh * cd + (1 - sh) * S[:, j]
+            d_, h_ = period_stats(r[dev][:, None]), period_stats(r[hol][:, None])
+            rows.append({"mode": mode, "books": " + ".join(names[i] for i in ss), "n": len(ss), "vol target": tau,
+                         "carry share": sh, "j": j, "sharpe dev": d_["sharpe"][0], "sharpe held out": h_["sharpe"][0],
+                         "%/yr dev": d_["%/yr"][0], "%/yr held out": h_["%/yr"][0], "vol% held out": h_["vol%"][0],
+                         "maxDD% dev": d_["maxDD%"][0], "maxDD% held out": h_["maxDD%"][0]})
+    W = pd.DataFrame(rows)
+    W.to_csv(out / "wide_portfolios.csv", index=False)
+
+    print(f"\n3. does adding books raise the Sharpe? Every subset of the {nf} families on equal risk (vol target 40%, no "
+          f"carry). Average by the number of books:")
+    base = W[(W["vol target"] == 0.4) & (W["carry share"] == 0)]
+    print(base.groupby(["mode", "n"])[["sharpe dev", "sharpe held out", "%/yr held out", "maxDD% held out"]]
+          .mean().to_string())
+    print("\n   the 12 subsets with the best dev Sharpe ('all' variants), and how they did held out:")
+    show = ["books", "sharpe dev", "sharpe held out", "%/yr held out", "vol% held out", "maxDD% held out"]
+    ba = base[base["mode"] == "all"].sort_values("sharpe dev", ascending=False)
+    print(ba.head(12)[show].to_string(index=False))
+    old = base[(base["mode"] == "all") & (base.books == f"trend majors + crowd top {a.top}")]
+    if len(old):
+        print(f"\n   for reference, the two books of the last run (trend majors + crowd top {a.top}): held out Sharpe "
+              f"{old['sharpe held out'].iloc[0]:.2f}")
+
+    # the portfolios to read in full
+    full = len(subsets) - 1                               # all families
+    nt = len(WIDE_TARGETS)
+    bp = base[base["mode"] == "pick"].sort_values("sharpe dev", ascending=False)
+    best_all = (int(ba.iloc[0]["j"]) // nt) % len(subsets)
+    best_pick = (int(bp.iloc[0]["j"]) // nt) % len(subsets)
+    choices = {"A  every family, all variants (nothing chosen)": ("all", full),
+               "B  the subset with the best dev Sharpe, all variants": ("all", best_all),
+               "C  the subset with the best dev Sharpe, picked variants": ("pick", best_pick)}
+    qstarts = [pd.Timestamp(a.hold_from)] + [q for q in pd.date_range(a.hold_from, a.to, freq="QS")
+                                              if q > pd.Timestamp(a.hold_from)]
+    first_ok = int(np.argmax(days >= d0))
+    series = {}
+    print(f"\n4. what each portfolio made held out at each volatility target and carry share (D = walk-forward: each "
+          f"quarter the 5 subsets with the best Sharpe over the previous two years, averaged)")
+    reach = []
+    for label in list(choices) + ["D  walk-forward over the subsets"]:
+        rows = []
+        for ti, tau in enumerate(WIDE_TARGETS):
+            if label.startswith("D"):
+                jj = [j for j, kk in enumerate(keys) if kk[0] == "all" and kk[2] == tau]
+                _, sl, _ = walk_forward(S[:, jj], days, qstarts, first_ok, top=5)
+                books = "changes each quarter"
+            else:
+                mode, si = choices[label]
+                j = keys.index((mode, subsets[si], tau))
+                sl = S[:, j]
+                books = " + ".join(names[i] for i in subsets[si])
+            for sh in WIDE_SHARES:
+                r = pd.Series(sh * cd + (1 - sh) * sl, index=days)
+                h = r[hol]
+                st = period_stats(h.to_numpy()[:, None])
+                row = {"vol target": tau, "carry": sh, "%/yr": st["%/yr"][0], "vol%": st["vol%"][0],
+                       "sharpe": st["sharpe"][0], "maxDD%": st["maxDD%"][0], "worst month%": worst_month(h)}
+                row.update(by_year(r[(days >= d0)]))
+                rows.append(row)
+                series[f"{label[:1]}|{tau:g}|{sh:g}"] = r
+                reach.append({"portfolio": label[:1], "vol target": tau, "carry": sh, "%/yr": st["%/yr"][0],
+                              "maxDD%": st["maxDD%"][0]})
+        print(f"\n   {label}: {books}")
+        print("   (years: dev and held out together, 2022 from the warm-up's end, the last year to the last day)")
+        print(pd.DataFrame(rows).to_string(index=False))
+    pd.DataFrame(series).to_csv(out / "wide_series.csv")
+    RC = pd.DataFrame(reach)
+    print("\n   the price of each target held out: the setting with the smallest drawdown that made it")
+    for tgt in (40, 60, 70, 80, 90):
+        parts = []
+        for pn in "ABCD":
+            g = RC[(RC.portfolio == pn) & (RC["%/yr"] >= tgt)].sort_values("maxDD%", ascending=False)
+            parts.append(f"{pn}: " + ("not reached" if g.empty else
+                                      f"vol {g.iloc[0]['vol target']:g}, carry {g.iloc[0]['carry']:g} -> "
+                                      f"{g.iloc[0]['%/yr']:.0f}%/yr, drawdown {g.iloc[0]['maxDD%']:.0f}%"))
+        print(f"   {tgt}%/yr  " + "; ".join(parts))
+
+    print(f"\n5. leverage and capacity, held out, carry 20%: how far the mix is scaled (k), the gross of the risk books "
+          f"(x capital; the carry legs come on top), and the yearly return after market impact (Y {WIDE_Y}, square "
+          f"root of trade over the coin's daily volume) at each capital. Impact counted on the crowd-type books only; "
+          f"the alt trend book's impact is not modelled.")
+    for label in list(choices):
+        mode, si = choices[label]
+        ss = subsets[si]
+        fsel = [names[i] for i in ss]
+        M = np.column_stack([FB[mode][fn].to_numpy() for fn in fsel])
+        Gm = np.column_stack([np.nan_to_num(FG[mode][fn].to_numpy()) for fn in fsel])
+        Am = np.column_stack([np.nan_to_num(FA[mode][fn].to_numpy()) if fn in FA[mode] else np.zeros(len(days))
+                              for fn in fsel])
+        raw, w = risk_parity(M)
+        rows = []
+        sh = 0.2
+        for tau in WIDE_TARGETS:
+            sc, k = scale_k(raw, tau, a.kmax)
+            port = sh * cd + (1 - sh) * sc
+            share = (1 - sh) * k[:, None] * w                     # each book's capital, x the portfolio's
+            gross = (share * Gm).sum(axis=1)[hol]
+            row = {"vol target": tau, "k median": np.median(k[hol]), "k 95th": np.percentile(k[hol], 95),
+                   "at cap %": 100 * (k[hol] >= a.kmax - 1e-9).mean(), "gross median": np.median(gross),
+                   "gross 95th": np.percentile(gross, 95), "gross max": gross.max(),
+                   "%/yr no impact": period_stats(port[hol][:, None])["%/yr"][0]}
+            for cap in WIDE_CAPS:
+                imp = (share * Am * np.sqrt(np.maximum(share, 0) * cap)).sum(axis=1)
+                row[f"%/yr ${cap / 1e6:g}M"] = period_stats((port - imp)[hol][:, None])["%/yr"][0]
+            rows.append(row)
+        print(f"\n   {label}: {' + '.join(fsel)}")
+        print(pd.DataFrame(rows).to_string(index=False))
+    print(f"\n   done in {time.time() - t0:,.0f} s; tables in {out}")
+    return 0
+
+
 # ── selftest ───────────────────────────────────────────────────────────────────────────────────────────────────
 def cmd_selftest(a) -> int:
     oks = []
@@ -455,6 +785,17 @@ def cmd_selftest(a) -> int:
     r1b, _, chb = walk_forward(M[:, [0, 2, 4, 1]], days, qs[:2], 0)
     oks.append((f"... and with the good column gone, the future-only one is not picked before its days: {[b for b, _ in chb]}",
                 all(b != 3 for b, _ in chb)))
+    R2 = np.column_stack([rng.normal(0, 0.01, 2000), rng.normal(0, 0.02, 2000), np.r_[np.full(500, np.nan),
+                                                                                    rng.normal(0, 0.01, 1500)]])
+    mixed, w2 = risk_parity(R2)
+    oks.append((f"equal risk: weights {np.round(w2[1500], 2)} for books at 1, 2 and 1% a day (expect 0.4, 0.2, 0.4); "
+                f"a book with no returns yet gets none ({w2[100, 2]:.2f})",
+                np.allclose(w2[1500], [0.4, 0.2, 0.4], atol=0.05) and w2[100, 2] == 0 and abs(w2[100, :2].sum() - 1) < 1e-12))
+    held = rng.uniform(-0.1, 0.1, (50, 6))
+    sg, vv = rng.uniform(0.02, 0.08, (50, 6)), rng.uniform(1e6, 1e8, (50, 6))
+    d_imp = np.abs(impact_load(held, sg, vv, 0.5) * np.sqrt(3e6) - cl.impact_cost(held, sg, vv, 3e6, 0.5)).max()
+    oks.append((f"impact per sqrt($) x sqrt(capital) = crowdlab's impact at that capital (largest difference {d_imp:.1e})",
+                d_imp < 1e-12))
     for s_, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s_}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -464,7 +805,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "selftest"):
+    for name in ("run", "wide", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--strategy", default="research/crowd_strategy.py")
         p.add_argument("--data", default="~/projects/marketlab/binance-data")
@@ -480,9 +821,12 @@ def main() -> int:
         p.add_argument("--carry-col", default="lev5_Y0.03_cap5")
         p.add_argument("--carry-const", type=float, default=12.0)
         p.add_argument("--warmup", type=int, default=60, help="days at the start left out of the dev numbers")
+        p.add_argument("--top", type=int, default=50, help="wide: the crowd book's universe (most traded coins)")
+        p.add_argument("--top-wide", type=int, default=150, help="wide: the wider universe")
+        p.add_argument("--kmax", type=float, default=8.0, help="wide: largest scale of the risk mix")
         p.add_argument("--out", default="~/hma_data/port")
     a = ap.parse_args()
-    return {"run": cmd_run, "selftest": cmd_selftest}[a.cmd](a)
+    return {"run": cmd_run, "wide": cmd_wide, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
