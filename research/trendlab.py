@@ -161,7 +161,8 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     r = (P / P.shift(1) - 1).fillna(0.0)
     f = F.fillna(0.0)
     unscaled = (raw.shift(1) * (r - f)).sum(axis=1)            # yesterday's raw weights on today's move
-    pv = unscaled.rolling(port_span, min_periods=30).std() * np.sqrt(365)
+    unscaled = unscaled.where(raw.shift(1).abs().sum(axis=1) > 0)   # only days the book held something: the empty
+    pv = unscaled.rolling(port_span, min_periods=30).std() * np.sqrt(365)   # warm-up must not read as calm
     if fast > 0:                                               # the book's own vol: the larger of slow and fast
         pv = np.fmax(pv, unscaled.rolling(fast, min_periods=min(fast, 10)).std() * np.sqrt(365))
     k = (vol_target / pv).replace([np.inf, -np.inf], np.nan).fillna(0.0)
@@ -250,6 +251,7 @@ def cmd_backtest(a) -> int:
                 keep[key] = R
                 rows.append({"lookbacks": key[0], "mode": md, "vol target%": 100 * vt, **stats(ret),
                              "sharpe 1st half": h1.get("sharpe", np.nan), "sharpe 2nd half": h2.get("sharpe", np.nan),
+                             "sharpe since 2022": stats(ret[ret.index >= pd.Timestamp("2022-01-01")]).get("sharpe", np.nan),
                              "%/yr 2nd half": h2.get("%/yr", np.nan), "gross avg": R["gross"].mean(),
                              "funding %/yr": 100 * R["fund"].sum() / yrs, "costs %/yr": 100 * R["cost"].sum() / yrs})
     Z = pd.DataFrame(rows)
@@ -542,6 +544,15 @@ def cmd_selftest(a) -> int:
     pg, _ = deflated_sharpe(good, 200, float(srs.var()))
     oks.append((f"deflated Sharpe: best of 200 noise series {100 * pb:.0f}% (expect < 95), a real edge {100 * pg:.0f}% "
                 f"(expect > 99); no-skill best Sharpe {s0:.2f}", pb < 0.95 and pg > 0.99))
+
+    # 13) warm-up: the book's own volatility is read only from days it held something, so it trades only after 30
+    #     such days instead of taking the empty warm-up for a calm market
+    R13 = run_trend(D3, [20, 40], 0.3)
+    S13, va13 = signals(D3["P"], [20, 40])
+    first_sig = int(np.argmax((S13.notna().sum(axis=1) > 0).to_numpy()))
+    first_w = int(np.argmax((R13["gross"] > 0).to_numpy())) + (900 - len(R13["gross"]))
+    oks.append((f"warm-up: first signal on day {first_sig}, first position on day {first_w} (expect at least 30 days later)",
+                first_w - first_sig >= 30))
 
     # 7) a fast volatility estimate: after the noise triples, the book's weights shrink sooner with it than without
     Pv = Pm.copy()
