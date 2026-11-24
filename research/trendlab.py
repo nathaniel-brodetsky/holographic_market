@@ -7,6 +7,9 @@ trendlab.py -- trend following on Binance USDT perps, daily, on the files fundsp
             sized to equal risk; the book scaled to a volatility target on its own past; long/short or long only;
             pays the perps' funding (a long pays positive funding) and a trading cost on every change of weight.
             A small grid; the setting with the best Sharpe on the first half is reported on the second half.
+  search    a fixed grid of about 300 variants (signal, lookbacks, short size, BTC regime, days between trades): the
+            average Sharpe of each choice over all the others, the best ones, and how likely the best is more than
+            luck once the number of tries is counted (deflated Sharpe)
   blend     the chosen trend book next to the carry book (carryrisk margin --capital-musd saves its equity curves):
             correlation, and every split of capital between the two at each trend volatility target
   selftest  synthetic data with known answers
@@ -71,17 +74,35 @@ def load_daily(root: Path, symbols: list[str], since: str = "", min_days: int = 
 
 
 # ── the book ────────────────────────────────────────────────────────────────────────────────────────────────────
-def signals(P: pd.DataFrame, lookbacks: list[int], vol_span: int = 60, min_hist: int = 90, fast: int = 0) -> tuple:
-    """Per coin and day (using closes up to that day only): the average over lookbacks of the log return over L days
-    divided by its expected size (daily volatility x sqrt L), clipped to +-2 and halved, so the signal is in [-1, 1];
+SIGNALS = {"tsmom": "L-day return / its expected size (daily vol x sqrt L), clipped to +-2, halved",
+           "sign": "the sign of the L-day return",
+           "ema": "log price minus its L-day EMA, over daily vol x sqrt L, clipped to +-2, halved",
+           "brk": "where the close sits in its L-day high-low range, -1 at the low, +1 at the high"}
+
+
+def signals(P: pd.DataFrame, lookbacks: list[int], vol_span: int = 60, min_hist: int = 90, fast: int = 0,
+            kind: str = "tsmom") -> tuple:
+    """Per coin and day (using closes up to that day only): the average over lookbacks of one of SIGNALS, in [-1, 1];
     and the coin's annual volatility (EWMA of daily log returns). NaN until min_hist days of history."""
     lr = np.log(P / P.shift(1))
     sd = lr.ewm(span=vol_span, min_periods=30).std()
     if fast > 0:                                               # the larger of the slow and the fast estimate:
         sd = np.fmax(sd, lr.ewm(span=fast, min_periods=min(fast, 30)).std())   # cuts size as soon as a coin wakes up
     S = None
+    lp = np.log(P)
     for L in lookbacks:
-        z = (np.log(P / P.shift(L)) / (sd * np.sqrt(L))).clip(-2, 2) / 2
+        if kind == "tsmom":
+            z = (np.log(P / P.shift(L)) / (sd * np.sqrt(L))).clip(-2, 2) / 2
+        elif kind == "sign":
+            z = np.sign(np.log(P / P.shift(L)))
+        elif kind == "ema":
+            z = ((lp - lp.ewm(span=L, min_periods=L).mean()) / (sd * np.sqrt(L))).clip(-2, 2) / 2
+        elif kind == "brk":
+            hi, lo = P.rolling(L, min_periods=L).max(), P.rolling(L, min_periods=L).min()
+            half = (hi - lo) / 2
+            z = ((P - (hi + lo) / 2) / half.where(half > 0)).clip(-1, 1)
+        else:
+            raise SystemExit(f"unknown signal {kind}: {', '.join(SIGNALS)}")
         S = z if S is None else S + z
     S = S / len(lookbacks)
     hist = P.notna().cumsum()
@@ -90,6 +111,7 @@ def signals(P: pd.DataFrame, lookbacks: list[int], vol_span: int = 60, min_hist:
 
 
 MODES = {"ls": "long/short", "lo": "long only", "ls50": "shorts at half size (crypto drifts up)",
+         "ls25": "shorts at a quarter size",
          "xs": "relative: each coin's signal minus that day's average over the coins (close to market neutral)",
          "fund": "long/short tilted by funding: a coin whose longs pay a lot is held less long / more short "
                  "(full tilt 0.5 at 30%/yr over the last 7 d)"}
@@ -103,6 +125,8 @@ def shape_signal(S: pd.DataFrame, F: pd.DataFrame, mode: str) -> pd.DataFrame:
         return S.clip(lower=0)
     if mode == "ls50":
         return S.where(~(S < 0), S * 0.5)
+    if mode == "ls25":
+        return S.where(~(S < 0), S * 0.25)
     if mode == "xs":
         return S.sub(S.mean(axis=1, skipna=True), axis=0).clip(-1, 1)
     if mode == "fund":
@@ -113,14 +137,24 @@ def shape_signal(S: pd.DataFrame, F: pd.DataFrame, mode: str) -> pd.DataFrame:
 
 
 def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls", cost_bp: float = 5.0,
-              max_gross: float = 4.0, max_w: float = 0.5, port_span: int = 60, fast: int = 0) -> dict:
+              max_gross: float = 4.0, max_w: float = 0.5, port_span: int = 60, fast: int = 0, kind: str = "tsmom",
+              regime: bool = False, rebal: int = 1) -> dict:
     """Weights set at each day's close from data up to that close, held over the next day. Every coin gets the same
     risk (signal / its volatility), averaged over the coins that can trade; the book is scaled so that its own past
     volatility (std of its unscaled daily returns over the last port_span days) hits vol_target; gross and single-coin
-    weights are capped. Daily P&L = sum w x (return - funding paid by a long) - cost x |change of weight|."""
+    weights are capped. Daily P&L = sum w x (return - funding paid by a long) - cost x |change of weight|.
+    regime: a coin other than BTC is held long only while BTC's own signal is up, short only while it is down.
+    rebal: weights are changed only every rebal days (held in between)."""
     P, F = D["P"], D["F"]
-    S, va = signals(P, lookbacks, fast=fast)
+    S, va = signals(P, lookbacks, fast=fast, kind=kind)
     S = shape_signal(S, F, mode)
+    if regime and "BTC" in S.columns:
+        b = S["BTC"]
+        alts = [c for c in S.columns if c != "BTC"]
+        A = S[alts]
+        up, dn = (b > 0).to_numpy()[:, None], (b < 0).to_numpy()[:, None]
+        A = A.where(~((A > 0).to_numpy() & ~up), 0.0).where(~((A < 0).to_numpy() & ~dn), 0.0)
+        S = pd.concat([S[["BTC"]], A], axis=1)[S.columns]
     raw = (S / va).replace([np.inf, -np.inf], np.nan)
     n = raw.notna().sum(axis=1).replace(0, np.nan)
     raw = raw.div(n, axis=0).fillna(0.0)                       # equal risk, averaged over the coins that trade
@@ -134,6 +168,10 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     W = raw.mul(k, axis=0).clip(-max_w, max_w)
     g = W.abs().sum(axis=1)
     W = W.mul(np.minimum(1.0, max_gross / g.replace(0, np.nan)).fillna(0.0), axis=0)
+    if rebal > 1:                                              # trade only every rebal days, hold in between
+        on = pd.Series(np.arange(len(W)) % rebal == 0, index=W.index)
+        W = W.where(on, np.nan).ffill().fillna(0.0)
+        g = W.abs().sum(axis=1)
     Wl = W.shift(1).fillna(0.0)                                # what is held over each day
     gross_ret = (Wl * r).sum(axis=1)
     fund = -(Wl * f).sum(axis=1)
@@ -201,7 +239,8 @@ def cmd_backtest(a) -> int:
     for lbs in sets:
         for md in modes:
             for vt in vts:
-                R = run_trend(D, lbs, vt, md, a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span)
+                R = run_trend(D, lbs, vt, md, a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span, kind=a.signal,
+                              regime=a.regime, rebal=a.rebal_days)
                 ret = R["ret"]
                 if split is None and len(ret):
                     split = ret.index[0] + (ret.index[-1] - ret.index[0]) / 2
@@ -244,6 +283,92 @@ def cmd_backtest(a) -> int:
     return 0
 
 
+# ── search: a fixed grid of variants, judged by factor averages and with the number of trials counted ────────────────
+SEARCH = {"signal": ["tsmom", "sign", "ema", "brk"],
+          "lookbacks": ["5,10,20,40", "10,20,40,80", "20,40,80,160", "10,20,40,80,160"],
+          "mode": ["ls", "ls50", "ls25"], "regime": [False, True], "rebal_d": [1, 3, 7]}
+
+
+def deflated_sharpe(ret: pd.Series, n_trials: int, sr_var: float) -> tuple[float, float]:
+    """Bailey and Lopez de Prado (2014): the probability that a Sharpe ratio this high is not just the best of n_trials
+    tries with no skill, given the spread of the tries' Sharpe ratios (sr_var, daily units) and the series' skew and
+    fat tails. Returns (probability, the Sharpe a no-skill best would show, annual)."""
+    from statistics import NormalDist
+    nd = NormalDist()
+    r = ret.dropna()
+    T = len(r)
+    sr = r.mean() / r.std() if r.std() > 0 else 0.0
+    emc = 0.5772156649
+    if n_trials > 1 and sr_var > 0:
+        sr0 = np.sqrt(sr_var) * ((1 - emc) * nd.inv_cdf(1 - 1 / n_trials) + emc * nd.inv_cdf(1 - 1 / (n_trials * np.e)))
+    else:
+        sr0 = 0.0
+    g3, g4 = float(r.skew()), float(r.kurt()) + 3.0
+    den = np.sqrt(max(1 - g3 * sr + (g4 - 1) / 4 * sr ** 2, 1e-12))
+    return float(nd.cdf((sr - sr0) * np.sqrt(T - 1) / den)), float(sr0 * np.sqrt(365))
+
+
+def cmd_search(a) -> int:
+    _fmt()
+    root = Path(a.data).expanduser()
+    D = load_daily(root, _universe(a, root), a.since, a.min_days)
+    vt = float(a.vol_targets.split(",")[0]) / 100
+    keys = list(SEARCH)
+    combos = [dict(zip(keys, v)) for v in __import__("itertools").product(*SEARCH.values())]
+    print(f"SEARCH  {len(combos)} variants fixed in advance ({'; '.join(f'{k}: {SEARCH[k]}' for k in keys)}), "
+          f"{D['P'].shape[1]} coins, vol target {100 * vt:g}%, fast vol {a.fast_span} d, cost {a.cost_bp:g} bp.\n"
+          "   signals: " + "; ".join(f"{k} = {v}" for k, v in SIGNALS.items()) + ".\n   regime = coins other than BTC "
+          "only long while BTC's own signal is up, only short while it is down; rebal_d = days between trades.", flush=True)
+    rows, rets = [], {}
+    split, since22 = None, pd.Timestamp("2022-01-01")
+    for i, c in enumerate(combos):
+        R = run_trend(D, [int(x) for x in c["lookbacks"].split(",")], vt, c["mode"], a.cost_bp, a.max_gross, a.max_w,
+                      fast=a.fast_span, kind=c["signal"], regime=c["regime"], rebal=c["rebal_d"])
+        ret = R["ret"]
+        if split is None and len(ret):
+            split = ret.index[0] + (ret.index[-1] - ret.index[0]) / 2
+        st = stats(ret)
+        rows.append({**c, "sharpe": st.get("sharpe", np.nan), "%/yr": st.get("%/yr", np.nan),
+                     "maxDD%": st.get("maxDD%", np.nan),
+                     "sharpe 1st half": stats(ret[ret.index < split]).get("sharpe", np.nan),
+                     "sharpe 2nd half": stats(ret[ret.index >= split]).get("sharpe", np.nan),
+                     "sharpe since 2022": stats(ret[ret.index >= since22]).get("sharpe", np.nan),
+                     "costs %/yr": 100 * R["cost"].sum() / max(len(ret) / 365, 1e-9),
+                     "_sr_daily": ret.mean() / ret.std() if ret.std() > 0 else np.nan})
+        rets[i] = ret
+    Z = pd.DataFrame(rows)
+    sc = ["sharpe", "sharpe 1st half", "sharpe 2nd half", "sharpe since 2022"]
+    print(f"\n1. average Sharpe at each level of each factor, over every other setting (halves split at {split:%Y-%m-%d}); "
+          f"a level that is better in every column is a real difference, one that wins only somewhere is noise")
+    for k in keys:
+        G = Z.groupby(k)[sc + ["costs %/yr"]].mean()
+        G["n"] = Z.groupby(k).size()
+        print(f"\n   {k}")
+        print(G.to_string())
+    out_cols = keys + ["sharpe", "%/yr", "maxDD%"] + sc[1:] + ["costs %/yr"]
+    top = Z.sort_values("sharpe", ascending=False)
+    print("\n2. the 15 best by whole-period Sharpe")
+    print(top[out_cols].head(15).to_string(index=False))
+    var = float(Z["_sr_daily"].var())
+    bi = int(top.index[0])
+    p_best, sr0 = deflated_sharpe(rets[bi], len(Z), var)
+    print(f"\n3. counting the tries: {len(Z)} variants, Sharpe spread across them {np.sqrt(var * 365):.2f} a year. With no "
+          f"skill at all, the best of {len(Z)} would show a Sharpe of about {sr0:.2f}. The best here, "
+          f"{top.iloc[0].sharpe:.2f}, beats that with probability {100 * p_best:.0f}% (deflated Sharpe; 95% is the usual "
+          f"bar).")
+    base = Z[(Z.signal == "tsmom") & (Z.lookbacks == "10,20,40,80") & (Z["mode"] == "ls50") & (~Z.regime) & (Z.rebal_d == 1)]
+    if len(base):
+        r0 = int((Z.sharpe > base.sharpe.iloc[0]).sum()) + 1
+        p0, _ = deflated_sharpe(rets[int(base.index[0])], len(Z), var)
+        print(f"   our current book (tsmom, 10-80 d, ls50, no regime, daily) ranks {r0} of {len(Z)}, Sharpe "
+              f"{base.sharpe.iloc[0]:.2f}; deflated probability {100 * p0:.0f}%")
+    if a.out:
+        out = Path(a.out).expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        Z.drop(columns=["_sr_daily"]).to_csv(out / f"trend_search_{a.universe}.csv", index=False)
+    return 0
+
+
 # ── blend with the carry book ───────────────────────────────────────────────────────────────────────────────────
 def blend_table(rc: pd.Series, rt: pd.Series, shares: list[float]) -> pd.DataFrame:
     """Capital split: a share in the carry book, the rest in the trend book (each run on its own capital), rebalanced
@@ -282,7 +407,8 @@ def cmd_blend(a) -> int:
           f"books, each on its own capital, rebalanced daily. Over the days both exist; no risk-free rate taken off.")
     out_rows = []
     for vt in (float(x) / 100 for x in a.vol_targets.split(",")):
-        rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span)["ret"]
+        rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span,
+                       kind=a.signal, regime=a.regime, rebal=a.rebal_days)["ret"]
         J = pd.concat([rc, rt], axis=1).dropna()
         corr = J.corr().iloc[0, 1] if len(J) > 30 and J.iloc[:, 0].std() > 0 else np.nan
         sw, sa = stats(J.iloc[:, 1]), stats(rt)
@@ -384,6 +510,39 @@ def cmd_selftest(a) -> int:
                 f"{abs(x.sum(axis=1)).max():.0e}; fund A long {fu.iloc[-2]['A']:+.2f} (expect +0.10), short "
                 f"{fu.iloc[-1]['A']:+.2f} (expect -1.00, clipped from -1.10)", ok8))
 
+    # 9) every signal kind stays in [-1, 1] and points up on the steady uptrend
+    kinds_ok = []
+    for kd in SIGNALS:
+        Sk, _ = signals(up, [10, 20, 40], kind=kd)
+        v = Sk["AAA"].dropna()
+        kinds_ok.append((kd, float(v.abs().max()), float(v.mean())))
+    oks.append(("signals " + ", ".join(f"{k} max {m:.2f} mean {u:+.2f}" for k, m, u in kinds_ok) + " (expect <= 1, > 0)",
+                all(m <= 1 + 1e-12 and u > 0 for _, m, u in kinds_ok)))
+
+    # 10) trading every 7 days: the weights do not change between trading days
+    W7 = run_trend(D3, [20, 40], 0.3, rebal=7)["W"]
+    chg = (W7.diff().abs().sum(axis=1) > 1e-12).to_numpy()
+    pos = np.arange(900)[900 - len(W7):]
+    oks.append((f"every 7 days: weight changes only on trading days ({int(chg[1:].sum())} changes, all on day % 7 == 0)",
+                bool(np.all(pos[1:][chg[1:]] % 7 == 0))))
+
+    # 11) BTC regime: with BTC trending down, an alt that trends up is not held long
+    Pr = pd.DataFrame({"BTC": 100 * np.exp(np.cumsum(-0.003 + rng.normal(0, 0.01, 900))), "ALT": up["AAA"].to_numpy()},
+                      index=days)
+    Dr = {"P": Pr, "F": pd.DataFrame(0.0, index=days, columns=["BTC", "ALT"])}
+    Wr = run_trend(Dr, [20, 40], 0.3, regime=True)["W"]
+    oks.append((f"BTC regime: ALT long on {int((Wr['ALT'].iloc[200:] > 0).sum())} days while BTC falls (expect few)",
+                (Wr["ALT"].iloc[200:] > 0).mean() < 0.1))
+
+    # 12) deflated Sharpe: the best of 200 coin flips is luck; a real edge over 3 years is not
+    flips = {i: pd.Series(rng.normal(0, 0.01, 1000)) for i in range(200)}
+    srs = pd.Series({i: f.mean() / f.std() for i, f in flips.items()})
+    pb, s0 = deflated_sharpe(flips[int(srs.idxmax())], 200, float(srs.var()))
+    good = pd.Series(rng.normal(0.003, 0.01, 1000))
+    pg, _ = deflated_sharpe(good, 200, float(srs.var()))
+    oks.append((f"deflated Sharpe: best of 200 noise series {100 * pb:.0f}% (expect < 95), a real edge {100 * pg:.0f}% "
+                f"(expect > 99); no-skill best Sharpe {s0:.2f}", pb < 0.95 and pg > 0.99))
+
     # 7) a fast volatility estimate: after the noise triples, the book's weights shrink sooner with it than without
     Pv = Pm.copy()
     jump = rng.normal(0, 0.09, (100, 12))
@@ -404,7 +563,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("backtest", "blend", "selftest"):
+    for name in ("backtest", "blend", "search", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread/binance")
         p.add_argument("--universe", default="all", choices=["all", "majors"])
@@ -420,6 +579,9 @@ def main() -> int:
         p.add_argument("--cost-bp", type=float, default=5.0, help="trading cost per side, bp of the weight changed")
         p.add_argument("--max-gross", type=float, default=4.0)
         p.add_argument("--max-w", type=float, default=0.5, help="largest weight in one coin, x capital")
+        p.add_argument("--signal", default="tsmom", choices=list(SIGNALS), help="backtest/blend: the signal")
+        p.add_argument("--regime", action="store_true", help="backtest/blend: other coins follow BTC's direction")
+        p.add_argument("--rebal-days", type=int, default=1, help="backtest/blend: days between trades")
         p.add_argument("--fast-span", type=int, default=0, help="also a fast volatility estimate over this many days; "
                                                                 "sizes use the larger of the two (0 = off), e.g. 10")
         p.add_argument("--carry-file", default="~/hma_data/carryrisk/margin_curve_equity.csv")
@@ -432,7 +594,7 @@ def main() -> int:
     a = ap.parse_args()
     if a.out in ("", "none"):
         a.out = ""
-    return {"backtest": cmd_backtest, "blend": cmd_blend, "selftest": cmd_selftest}[a.cmd](a)
+    return {"backtest": cmd_backtest, "blend": cmd_blend, "search": cmd_search, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
