@@ -10,6 +10,8 @@ trendlab.py -- trend following on Binance USDT perps, daily, on the files fundsp
   search    a fixed grid of about 300 variants (signal, lookbacks, short size, BTC regime, days between trades): the
             average Sharpe of each choice over all the others, the best ones, and how likely the best is more than
             luck once the number of tries is counted (deflated Sharpe)
+  stress    the combined book under events its history does not contain: an exchange failing (with the trend book on
+            the same exchange or another), a stablecoin losing its peg, funding running against the carry book
   blend     the chosen trend book next to the carry book (carryrisk margin --capital-musd saves its equity curves):
             correlation, and every split of capital between the two at each trend volatility target
   selftest  synthetic data with known answers
@@ -52,16 +54,17 @@ def _read(path: Path, col: str) -> pd.Series:
     return s[~s.index.duplicated()].sort_index().dropna()
 
 
-def load_daily(root: Path, symbols: list[str], since: str = "", min_days: int = 365) -> dict:
+def load_daily(root: Path, symbols: list[str], since: str = "", min_days: int = 365, kind: str = "perp",
+               until: str = "") -> dict:
     """Daily closes (the last hourly close of each UTC day) and the funding paid by a long that day (sum of the
     prints, fraction of notional), [days, coins]; coins with fewer than min_days of closes are left out."""
     px, fd = {}, {}
     for b in symbols:
-        c = _read(root / f"{b}_perp1h.csv.gz", "close")
+        c = _read(root / f"{b}_{kind}1h.csv.gz", "close")
         if len(c) < 24 * min_days:
             continue
         d = c.groupby(c.index.floor("D")).last()
-        f = _read(root / f"{b}_funding.csv.gz", "rate")
+        f = _read(root / f"{b}_funding.csv.gz", "rate") if kind == "perp" else pd.Series(dtype=float)
         px[b] = d
         fd[b] = f.groupby(f.index.floor("D")).sum() if len(f) else pd.Series(dtype=float)
     if not px:
@@ -69,6 +72,8 @@ def load_daily(root: Path, symbols: list[str], since: str = "", min_days: int = 
     P = pd.DataFrame(px).sort_index()
     if since:
         P = P[P.index >= pd.Timestamp(since)]
+    if until:
+        P = P[P.index <= pd.Timestamp(until)]
     F = pd.DataFrame(fd).reindex(P.index).reindex(columns=P.columns).fillna(0.0)
     return {"P": P, "F": F}
 
@@ -207,7 +212,8 @@ def stats(ret: pd.Series) -> dict:
 
 
 def _universe(a, root: Path) -> list[str]:
-    have = sorted(p.name.split("_perp1h")[0] for p in root.glob("*_perp1h.csv.gz"))
+    suf = f"_{getattr(a, 'file_kind', 'perp')}1h"
+    have = sorted(p.name.split(suf)[0] for p in root.glob(f"*{suf}.csv.gz"))
     drop = {x.strip().upper() for x in a.exclude.split(",") if x.strip()}
     if a.symbols:
         want = [x.strip() for x in a.symbols.split(",") if x.strip()]
@@ -239,7 +245,7 @@ def cmd_backtest(a) -> int:
     _fmt()
     root = Path(a.data).expanduser()
     syms = _universe(a, root)
-    D = load_daily(root, syms, a.since, a.min_days)
+    D = load_daily(root, syms, a.since, a.min_days, a.file_kind, a.until)
     P = D["P"]
     print(f"TREND  {P.shape[1]} Binance perps ({a.universe if not a.symbols else 'given'}), {P.index[0]:%Y-%m-%d} .. "
           f"{P.index[-1]:%Y-%m-%d}; daily; signal = average over the lookbacks of the L-day return / its expected "
@@ -331,7 +337,7 @@ def deflated_sharpe(ret: pd.Series, n_trials: int, sr_var: float) -> tuple[float
 def cmd_search(a) -> int:
     _fmt()
     root = Path(a.data).expanduser()
-    D = load_daily(root, _universe(a, root), a.since, a.min_days)
+    D = load_daily(root, _universe(a, root), a.since, a.min_days, a.file_kind, a.until)
     vt = float(a.vol_targets.split(",")[0]) / 100
     keys = list(SEARCH)
     combos = [dict(zip(keys, v)) for v in __import__("itertools").product(*SEARCH.values())]
@@ -401,32 +407,53 @@ def blend_table(rc: pd.Series, rt: pd.Series, shares: list[float]) -> pd.DataFra
     return pd.DataFrame(rows)
 
 
-def cmd_blend(a) -> int:
-    _fmt()
-    root = Path(a.data).expanduser()
-    D = load_daily(root, _universe(a, root), a.since, a.min_days)
-    if a.carry_const is not None:                              # a stand-in carry book: a constant return every day
-        days = D["P"].index
-        rc = pd.Series((1 + a.carry_const / 100) ** (1 / 365) - 1, index=days[1:])
-        col, cf = f"constant {a.carry_const:g}%/yr", Path("(none)")
-    else:
-        cf = Path(a.carry_file).expanduser()
+def _const(pct: float, days: pd.DatetimeIndex) -> pd.Series:
+    return pd.Series((1 + pct / 100) ** (1 / 365) - 1, index=days)
+
+
+def carry_returns(a, days: pd.DatetimeIndex) -> tuple[pd.Series, str]:
+    """Daily returns of the carry book. --carry-const: a constant only. Otherwise the equity files of --carry-file
+    (comma-separated; columns from --carry-col, in the same order), stitched: a later file wins wherever it has data
+    (e.g. HTX first, then Hyperliquid); --carry-fill: a constant on the days no file covers."""
+    if a.carry_const is not None:
+        return _const(a.carry_const, days[1:]), f"constant {a.carry_const:g}%/yr"
+    files = [x.strip() for x in a.carry_file.split(",") if x.strip()]
+    cols = [x.strip() for x in a.carry_col.split(",")] if a.carry_col else []
+    rc, parts = None, []
+    for i, f in enumerate(files):
+        cf = Path(f).expanduser()
         if not cf.exists():
-            raise SystemExit(f"{cf} not found: run carryrisk margin --capital-musd ... first (it saves the frontier's "
-                             f"equity), or pass --carry-const")
+            raise SystemExit(f"{cf} not found: run carryrisk margin --capital-musd ... --out <dir> first (it saves "
+                             f"margin_curve_equity.csv there), or pass --carry-const")
         E = pd.read_csv(cf, index_col=0, parse_dates=True)
-        col = a.carry_col or E.columns[0]
+        col = cols[i] if i < len(cols) and cols[i] else E.columns[0]
         if col not in E.columns:
             raise SystemExit(f"no column {col} in {cf}: {', '.join(E.columns)}")
         ce = E[col].dropna()
-        rc = ce.groupby(ce.index.floor("D")).last().pct_change().dropna()
+        r = ce.groupby(ce.index.floor("D")).last().pct_change().dropna()
+        parts.append(f"{cf.parent.name}/{col} {r.index[0]:%Y-%m-%d}..{r.index[-1]:%Y-%m-%d}")
+        rc = r if rc is None else r.combine_first(rc)
+    if a.carry_fill is not None:
+        fill = _const(a.carry_fill, days[1:])
+        rc = fill if rc is None else rc.combine_first(fill)
+        parts.append(f"constant {a.carry_fill:g}%/yr on the other days")
+    if rc is None:
+        raise SystemExit("no carry series: pass --carry-file or --carry-const")
+    return rc.sort_index(), "; ".join(parts)
+
+
+def cmd_blend(a) -> int:
+    _fmt()
+    root = Path(a.data).expanduser()
+    D = load_daily(root, _universe(a, root), a.since, a.min_days, a.file_kind, a.until)
+    rc, col = carry_returns(a, D["P"].index)
     lbs = _lb_sets(a.lookbacks)[0]
     shares = [float(x) for x in a.shares.split(",")]
     tdesc = f"ensemble {a.ensemble}" if a.ensemble else f"{a.signal}, lookbacks {','.join(map(str, lbs))} d"
-    print(f"BLEND  carry = {col} from {cf.name} ({rc.index[0]:%Y-%m-%d} .. {rc.index[-1]:%Y-%m-%d}); trend = "
+    print(f"BLEND  carry = {col} ({rc.index[0]:%Y-%m-%d} .. {rc.index[-1]:%Y-%m-%d}); trend = "
           f"{tdesc}, {a.modes.split(',')[0]}, {D['P'].shape[1]} coins. Capital split between the two "
           f"books, each on its own capital, rebalanced daily. Over the days both exist; no risk-free rate taken off.")
-    out_rows = []
+    out_rows, eqs = [], {}
     for vt in (float(x) / 100 for x in a.vol_targets.split(",")):
         rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span,
                        kind=a.signal, regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a))["ret"]
@@ -440,6 +467,8 @@ def cmd_blend(a) -> int:
         bad = J.iloc[:, 1] <= J.iloc[:, 1].quantile(0.05)
         T = blend_table(rc, rt, shares)
         T.insert(0, "trend vol%", 100 * vt)
+        for sh in shares:
+            eqs[f"tv{100 * vt:g}_cs{sh:g}"] = (1 + sh * J.iloc[:, 0] + (1 - sh) * J.iloc[:, 1]).cumprod()
         out_rows.append(T)
         print(f"   daily correlation with carry {corr:+.2f}; on the trend book's worst 5% of days the carry book made "
               f"{100 * J.iloc[:, 0][bad].mean():+.3f}% a day on average")
@@ -459,6 +488,50 @@ def cmd_blend(a) -> int:
         out = Path(a.out).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         B.to_csv(out / "trend_blend.csv", index=False)
+        pd.DataFrame(eqs).to_csv(out / "blend_equity.csv")
+    return 0
+
+
+# ── stress: the combined book under events the history does not contain ───────────────────────────────────────────
+def cmd_stress(a) -> int:
+    _fmt()
+    root = Path(a.data).expanduser()
+    D = load_daily(root, _universe(a, root), a.since, a.min_days, a.file_kind, a.until)
+    rc, desc = carry_returns(a, D["P"].index)
+    vt = float(a.vol_targets.split(",")[0]) / 100
+    rt = run_trend(D, _lb_sets(a.lookbacks)[0], vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w,
+                   fast=a.fast_span, kind=a.signal, regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a))["ret"]
+    J = pd.concat([rc.rename("c"), rt.rename("t")], axis=1).dropna()
+    hl, rec, nk = a.hl_share, a.recovery / 100, a.naked_move / 100
+    L2 = a.carry_lev / 2                                       # carry notional per leg, x carry capital
+    print(f"STRESS  the combined book: carry ({desc}) at {a.carry_lev:g}x with {100 * hl:g}% of its capital on "
+          f"Hyperliquid and the rest on Binance; trend at {100 * vt:g}% vol ({a.ensemble or a.signal}), all its capital on "
+          f"one exchange. % of total capital.\n   A failed exchange returns {a.recovery:g}% of what it held; the leg it "
+          f"leaves unhedged moves {a.naked_move:g}% against us before it is closed; a stablecoin loses {a.depeg:g}%; "
+          f"funding runs {a.funding_flip:g}%/yr against the carry book for 3 months. The last four columns are history "
+          f"({J.index[0]:%Y-%m-%d} .. {J.index[-1]:%Y-%m-%d}).")
+    rows = []
+    for s_ in [float(x) for x in a.shares.split(",")]:
+        b = s_ * J.c + (1 - s_) * J.t
+        st = stats(b)
+        yr = b.groupby(b.index.year).apply(lambda x: (1 + x).prod() - 1)
+        rows.append({
+            "carry share": s_,
+            "HL fails": -100 * s_ * (hl * (1 - rec) + L2 * nk),
+            "Binance fails, trend there": -100 * (s_ * ((1 - hl) * (1 - rec) + L2 * nk) + (1 - s_) * (1 - rec)),
+            "Binance fails, trend elsewhere": -100 * s_ * ((1 - hl) * (1 - rec) + L2 * nk),
+            f"USDT -{a.depeg:g}% (Binance side + trend)": -a.depeg * (s_ * (1 - hl) + (1 - s_)),
+            "funding against 3 m": -100 * s_ * a.funding_flip / 100 * 0.25 * L2,
+            "worst day": st.get("worst day%"), "worst 30 d": st.get("worst 30d%"),
+            "worst calendar year": 100 * float(yr.min()), "max DD": st.get("maxDD%")})
+    print(pd.DataFrame(rows).to_string(index=False))
+    print("   read: an exchange failure costs what sits on it, so the trend book belongs on a different exchange from "
+          "the carry book's Binance leg, and collateral off the exchange (a custodian that mirrors it) cuts the first "
+          "columns to a fraction")
+    if a.out:
+        out = Path(a.out).expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_csv(out / "stress_combined.csv", index=False)
     return 0
 
 
@@ -583,6 +656,28 @@ def cmd_selftest(a) -> int:
                 np.allclose(Wa14.to_numpy(), Wb14.to_numpy()) and Wc["gross"].mean() > 0 and Se.notna().any().any()
                 and Sm.notna().any().any()))
 
+    # 15) stitched carry: file A (+1% a day) then file B (+2% a day) from its own start; a constant before A
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="trendlab_"))
+    eA = pd.Series(np.cumprod(np.full(10, 1.01)), index=days[10:20])
+    eB = pd.Series(np.cumprod(np.full(10, 1.02)), index=days[15:25])
+    eA.to_frame("x").to_csv(tmp / "a.csv")
+    eB.to_frame("y").to_csv(tmp / "b.csv")
+    ns = argparse.Namespace(carry_const=None, carry_file=f"{tmp / 'a.csv'},{tmp / 'b.csv'}", carry_col="x,y",
+                            carry_fill=36.5)
+    rc15, _ = carry_returns(ns, days[:30])
+    ok15 = (abs(rc15.loc[days[12]] - 0.01) < 1e-12 and abs(rc15.loc[days[18]] - 0.02) < 1e-12
+            and abs(rc15.loc[days[5]] - ((1.365) ** (1 / 365) - 1)) < 1e-12 and abs(rc15.loc[days[15]] - 0.01) < 1e-12)
+    oks.append((f"stitched carry: day 12 {100 * rc15.loc[days[12]]:.1f}% (A), day 18 {100 * rc15.loc[days[18]]:.1f}% (B), "
+                f"day 5 the 36.5%/yr fill", ok15))
+
+    # 16) spot files: read like perps, with no funding
+    pd.DataFrame({"ts": (pd.date_range("2018-01-01", periods=24 * 400, freq="h") - pd.Timestamp("1970-01-01"))
+                  // pd.Timedelta(milliseconds=1), "close": 100.0, "vol": 1.0}).to_csv(tmp / "BTC_spot1h.csv.gz", index=False)
+    D16 = load_daily(tmp, ["BTC"], kind="spot")
+    oks.append((f"spot files: {D16['P'].shape[0]} days, funding total {float(D16['F'].abs().sum().sum()):.1f} (expect 400, 0)",
+                D16["P"].shape[0] == 400 and float(D16["F"].abs().sum().sum()) == 0.0))
+
     # 7) a fast volatility estimate: after the noise triples, the book's weights shrink sooner with it than without
     Pv = Pm.copy()
     jump = rng.normal(0, 0.09, (100, 12))
@@ -603,13 +698,14 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("backtest", "blend", "search", "selftest"):
+    for name in ("backtest", "blend", "search", "stress", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread/binance")
         p.add_argument("--universe", default="all", choices=["all", "majors"])
         p.add_argument("--symbols", default="", help="base assets (overrides --universe)")
         p.add_argument("--exclude", default="")
         p.add_argument("--since", default="")
+        p.add_argument("--until", default="", help="last day used, e.g. 2019-12-31")
         p.add_argument("--min-days", type=int, default=365, help="leave out coins with less history")
         p.add_argument("--lookbacks", default="10,20,40,80;20,40,80,160;40,80,160",
                        help="sets of lookbacks in days, ';' between sets (blend uses the first set)")
@@ -629,6 +725,17 @@ def main() -> int:
                                                                 "sizes use the larger of the two (0 = off), e.g. 10")
         p.add_argument("--carry-file", default="~/hma_data/carryrisk/margin_curve_equity.csv")
         p.add_argument("--carry-col", default="", help="blend: which carry run (default: the first column)")
+        p.add_argument("--file-kind", default="perp", choices=["perp", "spot"], help="perp files (with funding) or spot "
+                                                                                     "files (no funding: before perps "
+                                                                                     "existed)")
+        p.add_argument("--carry-fill", type=float, default=None, help="blend/stress: %% a year on the days no carry file "
+                                                                      "covers")
+        p.add_argument("--hl-share", type=float, default=0.5, help="stress: share of the carry capital on Hyperliquid")
+        p.add_argument("--carry-lev", type=float, default=5.0, help="stress: carry leverage per leg")
+        p.add_argument("--recovery", type=float, default=0.0, help="stress: %% a failed exchange gives back")
+        p.add_argument("--naked-move", type=float, default=5.0, help="stress: %% the unhedged leg moves before it is closed")
+        p.add_argument("--depeg", type=float, default=10.0, help="stress: %% a stablecoin loses")
+        p.add_argument("--funding-flip", type=float, default=10.0, help="stress: %%/yr funding against the carry book")
         p.add_argument("--carry-const", type=float, default=None, help="blend: instead of the file, a carry book that "
                                                                        "earns this %% a year every day (to reach back "
                                                                        "before the carry history starts)")
@@ -637,7 +744,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.out in ("", "none"):
         a.out = ""
-    return {"backtest": cmd_backtest, "blend": cmd_blend, "search": cmd_search, "selftest": cmd_selftest}[a.cmd](a)
+    return {"backtest": cmd_backtest, "blend": cmd_blend, "search": cmd_search, "stress": cmd_stress,
+            "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
