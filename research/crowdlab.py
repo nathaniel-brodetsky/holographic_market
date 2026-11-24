@@ -15,10 +15,14 @@ made of and how it sits next to the carry and trend books.
             6. the neighbourhood of the rule (share, hold, universe, which ratio), counted as tries
             7. market impact by capital
             8. next to the carry and trend books: correlation and three-book blends
+  checks    9. the book as traded: positions that drift inside the week instead of weights fixed every day
+            10. where its funding comes from: by coin, by the coin's age, by how extreme the funding was
+            11. risk limits that leave the picks alone (trim a drifted position, close a losing one), for reading
   selftest  synthetic data with known answers, and a small fake binance-data folder read by both loaders
 
   python research/crowdlab.py selftest --strategy research/crowd_strategy.py
   python research/crowdlab.py report --data ~/binance-data --strategy research/crowd_strategy.py
+  python research/crowdlab.py checks --data ~/binance-data --strategy research/crowd_strategy.py
 
 The rule is never changed on the held-out years: what runs there is the frozen rule, its parts and its neighbours,
 read and not chosen from. Returns are on capital (gross 1x: half long, half short), no risk-free rate taken off.
@@ -359,6 +363,259 @@ def impact_cost(held: np.ndarray, sig: np.ndarray, vol: np.ndarray, capital: flo
     return np.nansum(c, axis=1)
 
 
+# ── next to our books ──────────────────────────────────────────────────────────────────────────────────────────
+MIXES = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0.5, 0.5, 0), (0.5, 0.25, 0.25), (0.4, 0.3, 0.3), (0.34, 0.33, 0.33),
+         (0.6, 0.2, 0.2), (0.3, 0.4, 0.3), (0, 0.5, 0.5)]
+
+
+def our_books(a) -> tuple[pd.Series | None, pd.Series | None]:
+    """The trend book's daily returns (trendlab's saved returns, the column at --trend-vol) and the carry book's
+    (carryrisk's saved equity, --carry-col)."""
+    tr = cr = None
+    tf = Path(a.trend_file).expanduser() if a.trend_file else None
+    if tf and tf.exists():
+        T = pd.read_csv(tf, index_col=0, parse_dates=True)
+        col = next((c for c in T.columns if c.endswith(f"|{a.trend_vol:g}")), T.columns[0])
+        tr = T[col].dropna()
+    cf = Path(a.carry_file).expanduser() if a.carry_file else None
+    if cf and cf.exists():
+        E = pd.read_csv(cf, index_col=0, parse_dates=True)
+        ce = E[a.carry_col if a.carry_col in E.columns else E.columns[0]].dropna()
+        cr = ce.groupby(ce.index.floor("D")).last().pct_change().dropna()
+    return tr, cr
+
+
+def next_to_books(net: pd.Series, tr, cr, a, out: Path, tag: str) -> None:
+    if tr is None and cr is None:
+        print("   no trend or carry files found: pass --trend-file and --carry-file")
+        return
+    J = pd.concat({"crowd": net, **({"trend": tr} if tr is not None else {}), **({"carry": cr} if cr is not None else {})},
+                  axis=1, sort=True)
+    print("   correlation over the days each pair shares:")
+    print(J.corr(min_periods=60).to_string())
+    if tr is not None:
+        bad = net <= net.quantile(0.05)
+        print(f"   on the crowd book's worst 5% of days the trend book made {100 * tr.reindex(net.index)[bad].mean():+.3f}% "
+              f"a day on average; on the trend book's worst 5% the crowd book made "
+              f"{100 * net.reindex(tr.index)[tr <= tr.quantile(0.05)].mean():+.3f}%")
+    const = pd.Series((1 + a.carry_const / 100) ** (1 / 365) - 1, index=net.index)
+    for label, carry in ((f"carry at a constant {a.carry_const:g}%/yr", const), ("the real carry replay", cr)):
+        if carry is None or tr is None:
+            continue
+        K = pd.concat({"c": carry, "t": tr, "x": net}, axis=1, sort=True).dropna()
+        if len(K) < 60:
+            continue
+        rows = []
+        for c_, t_, x_ in MIXES:
+            st = stats(c_ * K.c + t_ * K.t + x_ * K.x)
+            rows.append({"carry": c_, f"trend ({a.trend_vol:g}% vol)": t_, "crowd": x_, **{k: st.get(k) for k in
+                         ("%/yr", "vol%/yr", "sharpe", "maxDD%", "worst day%")}})
+        print(f"\n   capital split, rebalanced daily, {label} ({K.index[0]:%Y-%m-%d} .. {K.index[-1]:%Y-%m-%d}):")
+        print(pd.DataFrame(rows).to_string(index=False))
+    J.to_csv(out / f"{tag}_vs_books.csv")
+
+
+# ── the book as it would be traded: weights drift inside the week ───────────────────────────────────────────────
+def bh_core(x: np.ndarray, inu: np.ndarray, pr: np.ndarray, fu: np.ndarray, start: int, hold: int = 7,
+            q: float = 0.2, cost_bp: float = 9.0, cap: float = np.inf, stop: float = np.inf) -> dict:
+    """The same picks, held as positions rather than as weights: each tranche buys its seventh at the trade and lets
+    it ride with the price until its next rebalance, which trades back from where the positions drifted. Returns stay
+    on a fixed capital (as crowd_strategy), so a short whose coin triples is three times its first size.
+    Risk limits, both off by default and neither touching the picks: `cap` trims a position back to cap x its size at
+    the trade once it drifts past that; `stop` closes a position for the rest of its week once it has lost that share
+    of capital. Both trade at the next 01:00, with the day's other trades, and pay the same cost.
+    pr and fu: price return and funding per day, 0 where there is no price."""
+    n, m = x.shape
+    c = cost_bp / 2 / 1e4
+    price, fundp, cost = np.zeros(n), np.zeros(n), np.zeros(n)
+    pc, fc, expo = np.zeros((n, m)), np.zeros((n, m)), np.zeros((n, m))
+    trims = stops = 0
+    for k in range(hold):
+        v, entry, run = np.zeros(m), np.zeros(m), np.zeros(m)
+        for i in range(start + k, n - 1):
+            if (i - start - k) % hold == 0:
+                new = pick(x[i], inu[i], q) / hold
+                cost[i] += np.abs(new - v).sum() * c
+                v, entry, run = new.copy(), new.copy(), np.zeros(m)
+            r, f = pr[i + 1], fu[i + 1]
+            dp, df = v * r, -v * f
+            pc[i + 1] += dp
+            fc[i + 1] += df
+            expo[i + 1] += v
+            price[i + 1] += dp.sum()
+            fundp[i + 1] += df.sum()
+            run += dp + df
+            v = v * (1 + r)
+            if np.isfinite(cap):
+                big = np.abs(v) > cap * np.abs(entry)
+                if big.any():
+                    tgt = np.where(big, cap * entry, v)
+                    cost[i + 1] += np.abs(v - tgt).sum() * c
+                    trims += int(big.sum())
+                    v = tgt
+            if np.isfinite(stop):
+                hit = (run < -stop) & (v != 0)
+                if hit.any():
+                    cost[i + 1] += np.abs(v[hit]).sum() * c
+                    stops += int(hit.sum())
+                    v = np.where(hit, 0.0, v)
+                    entry = np.where(hit, 0.0, entry)
+    return {"net": price + fundp - cost, "price": price, "funding": fundp, "cost": cost, "pc": pc, "fc": fc,
+            "expo": expo, "trims": trims, "stops": stops}
+
+
+def book_bh(P: Panel, x: np.ndarray, start: int, inu: np.ndarray, **kw) -> dict:
+    ok = np.isfinite(P.pr)
+    R = bh_core(x, inu, np.where(ok, P.pr, 0.0), np.where(ok, P.fund, 0.0), start, **kw)
+    idx = pd.DatetimeIndex(P.dates[start:])
+    for k in ("net", "price", "funding", "cost"):
+        R[k] = pd.Series(R[k][start:], index=idx)
+    pos, neg = np.clip(R["expo"], 0, None), np.clip(R["expo"], None, 0)
+    rr = np.where(ok, P.pr - P.fund, 0.0)
+    R["long"] = pd.Series((pos * rr).sum(axis=1)[start:], index=idx)
+    R["short"] = pd.Series((neg * rr).sum(axis=1)[start:], index=idx)
+    return R
+
+
+def worst_coin_weeks(contrib: np.ndarray, short_mask: np.ndarray, P: Panel, start: int, k: int = 10) -> pd.DataFrame:
+    """One short coin's loss summed over 7 days, % of capital, the k worst (one per coin and week)."""
+    c = np.where(short_mask, contrib, 0.0)
+    roll = pd.DataFrame(c).rolling(7, min_periods=1).sum().to_numpy()[start:]
+    order = np.argsort(roll, axis=None)[:400]
+    seen, rows = set(), []
+    for flat in order:
+        i, j = np.unravel_index(flat, roll.shape)
+        if (j, i // 7) in seen:
+            continue
+        seen.add((j, i // 7))
+        move = P.close[start + i, j] / P.close[max(start + i - 7, 0), j] - 1
+        rows.append({"7 days to": P.dates[start + i], "coin": P.syms[j], "% of capital": 100 * roll[i, j],
+                     "coin's move %": 100 * move})
+        if len(rows) == k:
+            break
+    return pd.DataFrame(rows)
+
+
+def listing_dates(root: Path, syms: list[str]) -> dict:
+    """Each symbol's first daily kline (its first day trading as a USD-M perpetual in the folder)."""
+    out = {}
+    for s in syms:
+        f = root / "um" / "klines1d" / f"{s}.csv"
+        try:
+            with f.open(newline="") as fh:
+                r = next(csv.DictReader(fh))
+            out[s] = pd.Timestamp(int(r["open_time"]), unit="ms")
+        except (OSError, StopIteration, KeyError, ValueError):
+            out[s] = pd.NaT
+    return out
+
+
+def cmd_checks(a) -> int:
+    """9-11: the book as traded (positions that drift), where its funding comes from, and risk limits."""
+    _fmt()
+    cs = load_strategy(a.strategy)
+    root = Path(a.data).expanduser()
+    out = Path(a.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"loading {root} from {a.dev_from} to {a.to} (cached in {out}) ...", flush=True)
+    P = load_panel(cs, root, a.dev_from, a.to, a.hours, out, a.refresh)
+    start = P.dates.index(a.dev_from)
+    x0 = -P.metrics["count_long_short_ratio"]
+    inu = universe(P.close, P.qvol, 50)
+    base = run_book(P, x0, start, cost_bp=a.cost_bp, inu=inu)
+    bh = book_bh(P, x0, start, inu, cost_bp=a.cost_bp)
+    periods = {"dev": (a.dev_from, a.dev_to), "held out": (a.hold_from, a.to), "all": (a.dev_from, a.to)}
+
+    # 9. as traded
+    print(f"\n9. the book as it would be traded: the rule's book keeps each tranche's weights fixed every day (a free "
+          f"daily rebalance inside the week); traded, each tranche buys its positions and lets them drift with the "
+          f"price until its next rebalance. Same picks, same {a.cost_bp:g} bp, funding on the drifted size.")
+    rows = []
+    for name, (p0, p1) in periods.items():
+        for lab, B in (("fixed weights (the rule)", base), ("drifting positions", bh)):
+            st = stats(_period(B["net"], p0, p1))
+            yrs = max(len(_period(B["net"], p0, p1)) / 365, 1e-9)
+            rows.append({"period": name, "book": lab, **{k: st.get(k) for k in ("%/yr", "vol%/yr", "sharpe", "maxDD%",
+                         "worst day%")}, "price %/yr": 100 * _period(B["price"], p0, p1).sum() / yrs,
+                         "funding %/yr": 100 * _period(B["funding"], p0, p1).sum() / yrs,
+                         "costs %/yr": -100 * _period(B["cost"], p0, p1).sum() / yrs,
+                         "long %/yr": 100 * _period(B["long"], p0, p1).sum() / yrs,
+                         "short %/yr": 100 * _period(B["short"], p0, p1).sum() / yrs})
+    print(pd.DataFrame(rows).to_string(index=False))
+    g = np.abs(bh["expo"][start:]).sum(axis=1)
+    print(f"   drifting book's gross: average {g.mean():.2f}x, 99th percentile {np.percentile(g, 99):.2f}x, "
+          f"largest {g.max():.2f}x; daily correlation with the fixed-weight book "
+          f"{pd.concat([base['net'], bh['net']], axis=1).corr().iloc[0, 1]:.3f}")
+    print("   worst squeezes with drifting positions (one short coin, 7 days, % of capital):")
+    print(worst_coin_weeks(bh["pc"] + bh["fc"], bh["expo"] < 0, P, start).to_string(index=False))
+
+    # 10. where the funding comes from
+    lst = listing_dates(root, P.syms)
+    p0, p1 = a.hold_from, a.to
+    i0, i1 = P.dates.index(p0), P.dates.index(p1) + 1
+    yrs = (i1 - i0) / 365
+    fc, pc, ex = bh["fc"][i0:i1], bh["pc"][i0:i1], bh["expo"][i0:i1]
+    tot_f = fc.sum()
+    per = pd.DataFrame({"coin": P.syms, "listed": [lst[s] for s in P.syms],
+                        "funding %/yr": 100 * fc.sum(axis=0) / yrs, "price %/yr": 100 * pc.sum(axis=0) / yrs,
+                        "days held": (ex != 0).sum(axis=0),
+                        "mostly": np.where(ex.sum(axis=0) > 0, "long", np.where(ex.sum(axis=0) < 0, "short", "")),
+                        "mean |funding| bp/day when held": [1e4 * np.nanmean(np.abs(P.fund[i0:i1, j][ex[:, j] != 0]))
+                                                           if (ex[:, j] != 0).any() else np.nan for j in range(len(P.syms))]})
+    per["total %/yr"] = per["funding %/yr"] + per["price %/yr"]
+    per = per[per["days held"] > 0].sort_values("funding %/yr", ascending=False)
+    earned = per["funding %/yr"].clip(lower=0).sum()
+    print(f"\n10. where the funding comes from, held-out years {p0} .. {p1}, drifting book: {100 * tot_f / yrs:.1f}%/yr "
+          f"net of funding from {len(per)} coins ({earned:.1f}%/yr earned on the coins that paid us, "
+          f"{per['funding %/yr'].clip(upper=0).sum():.1f}%/yr paid on the rest); of what was earned the top 5 coins "
+          f"brought {100 * per['funding %/yr'].head(5).sum() / earned:.0f}%, the top 10 "
+          f"{100 * per['funding %/yr'].head(10).sum() / earned:.0f}%")
+    show = per.head(12).copy()
+    show["listed"] = [f"{t:%Y-%m-%d}" if pd.notna(t) else "?" for t in show["listed"]]
+    print(show.to_string(index=False))
+    days = pd.DatetimeIndex(P.dates[i0:i1])
+    age = np.array([[(d - lst[s]).days if pd.notna(lst[s]) else 10_000 for s in P.syms] for d in days])
+    fday = np.abs(P.fund[i0:i1])
+    brows = []
+    for lab, msk in (("listed under 90 days", age < 90), ("90 days to 1 year", (age >= 90) & (age < 365)),
+                     ("over 1 year", age >= 365)):
+        brows.append({"coins by age at the day": lab, "share of gross exposure %": 100 * np.abs(ex[msk]).sum() / np.abs(ex).sum(),
+                      "funding %/yr": 100 * fc[msk].sum() / yrs, "price %/yr": 100 * pc[msk].sum() / yrs,
+                      "total %/yr": 100 * (fc[msk].sum() + pc[msk].sum()) / yrs})
+    print(pd.DataFrame(brows).to_string(index=False))
+    frows = []
+    for lab, msk in (("under 5 bp a day", fday < 5e-4), ("5-25 bp a day", (fday >= 5e-4) & (fday < 25e-4)),
+                     ("over 25 bp a day", fday >= 25e-4)):
+        frows.append({"coin-days by |funding|": lab, "share of gross exposure %": 100 * np.abs(ex[msk]).sum() / np.abs(ex).sum(),
+                      "funding %/yr": 100 * fc[msk].sum() / yrs, "price %/yr": 100 * pc[msk].sum() / yrs})
+    print(pd.DataFrame(frows).to_string(index=False))
+    per.to_csv(out / "crowd_funding_by_coin.csv", index=False)
+
+    # 11. risk limits
+    print("\n11. risk limits on the drifting book, the picks untouched: trim a position back to N x its size at the "
+          "trade, or close it for the week once it has lost X% of capital. For reading: a limit is chosen on the dev "
+          "years or on what we can stand to lose, not on the held-out column.")
+    lrows = []
+    for lab, kw in (("none", {}), ("trim at 3x", {"cap": 3.0}), ("trim at 2x", {"cap": 2.0}), ("trim at 1.5x", {"cap": 1.5}),
+                    ("stop at 2% of capital", {"stop": 0.02}), ("stop at 1%", {"stop": 0.01}),
+                    ("stop at 0.5%", {"stop": 0.005}), ("trim 2x + stop 1%", {"cap": 2.0, "stop": 0.01})):
+        R = bh if not kw else book_bh(P, x0, start, inu, cost_bp=a.cost_bp, **kw)
+        sd, sh, sa = (stats(_period(R["net"], p0_, p1_)) for p0_, p1_ in periods.values())
+        w = worst_coin_weeks(R["pc"] + R["fc"], R["expo"] < 0, P, start, k=1)
+        lrows.append({"limit": lab, "sharpe dev": sd.get("sharpe"), "sharpe held out": sh.get("sharpe"),
+                      "%/yr all": sa.get("%/yr"), "maxDD% all": sa.get("maxDD%"),
+                      "worst coin-week %": w["% of capital"].iloc[0] if len(w) else np.nan,
+                      "costs %/yr": -100 * R["cost"].mean() * 365, "times it fired": R["trims"] + R["stops"]})
+    print(pd.DataFrame(lrows).to_string(index=False))
+
+    # the drifting book next to ours
+    tr, cr = our_books(a)
+    print("\n   the drifting book next to our books:")
+    next_to_books(bh["net"], tr, cr, a, out, "crowd_drift")
+    bh["net"].to_csv(out / "crowd_drift_net.csv", header=["net"])
+    return 0
+
+
 # ── report ─────────────────────────────────────────────────────────────────────────────────────────────────────
 def _period(s: pd.Series, a, b) -> pd.Series:
     return s[(s.index >= pd.Timestamp(a)) & (s.index <= pd.Timestamp(b))]
@@ -571,49 +828,9 @@ def cmd_report(a) -> int:
     del hp
 
     # 8. next to carry and trend
-    tr = None
-    tf = Path(a.trend_file).expanduser() if a.trend_file else None
-    if tf and tf.exists():
-        T = pd.read_csv(tf, index_col=0, parse_dates=True)
-        col = next((c for c in T.columns if c.endswith(f"|{a.trend_vol:g}")), T.columns[0])
-        tr = T[col].dropna()
-    cr = None
-    cf = Path(a.carry_file).expanduser() if a.carry_file else None
-    if cf and cf.exists():
-        E = pd.read_csv(cf, index_col=0, parse_dates=True)
-        ce = E[a.carry_col if a.carry_col in E.columns else E.columns[0]].dropna()
-        cr = ce.groupby(ce.index.floor("D")).last().pct_change().dropna()
+    tr, cr = our_books(a)
     print("\n8. next to our books (daily returns; the crowd book's day runs from 01:00 UTC, the others' from 00:00)")
-    if tr is None and cr is None:
-        print("   no trend or carry files found: pass --trend-file and --carry-file")
-        return 0
-    J = pd.concat({"crowd": net, **({"trend": tr} if tr is not None else {}), **({"carry": cr} if cr is not None else {})},
-                  axis=1, sort=True)
-    print("   correlation over the days each pair shares:")
-    print(J.corr(min_periods=60).to_string())
-    if tr is not None:
-        bad = net <= net.quantile(0.05)
-        print(f"   on the crowd book's worst 5% of days the trend book made {100 * tr.reindex(net.index)[bad].mean():+.3f}% "
-              f"a day on average; on the trend book's worst 5% the crowd book made "
-              f"{100 * net.reindex(tr.index)[tr <= tr.quantile(0.05)].mean():+.3f}%")
-    const = pd.Series((1 + a.carry_const / 100) ** (1 / 365) - 1, index=net.index)
-    mixes = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0.5, 0.5, 0), (0.5, 0.25, 0.25), (0.4, 0.3, 0.3), (0.34, 0.33, 0.33),
-             (0.6, 0.2, 0.2), (0.3, 0.4, 0.3), (0, 0.5, 0.5)]
-    for label, carry in ((f"carry at a constant {a.carry_const:g}%/yr, {a.dev_from} on", const),
-                         ("the real carry replay", cr)):
-        if carry is None or tr is None:
-            continue
-        K = pd.concat({"c": carry, "t": tr, "x": net}, axis=1, sort=True).dropna()
-        if len(K) < 60:
-            continue
-        rows = []
-        for c_, t_, x_ in mixes:
-            st = stats(c_ * K.c + t_ * K.t + x_ * K.x)
-            rows.append({"carry": c_, f"trend ({a.trend_vol:g}% vol)": t_, "crowd": x_, **{k: st.get(k) for k in
-                         ("%/yr", "vol%/yr", "sharpe", "maxDD%", "worst day%")}})
-        print(f"\n   capital split, rebalanced daily, {label} ({K.index[0]:%Y-%m-%d} .. {K.index[-1]:%Y-%m-%d}):")
-        print(pd.DataFrame(rows).to_string(index=False))
-    J.to_csv(out / "crowd_vs_books.csv")
+    next_to_books(net, tr, cr, a, out, "crowd")
     net.to_csv(out / "crowd_net.csv", header=["net"])
     return 0
 
@@ -748,6 +965,50 @@ def cmd_selftest(a) -> int:
                 f"{int((h1[30] != 0).sum())} / {int((h2[30] != 0).sum())} (more at 0.3)",
                 abs(np.abs(h1[10]).sum() - 1) < 1e-12 and (h2[30] != 0).sum() > (h1[30] != 0).sum()))
 
+    # 8) drifting positions: with no price moves they are the fixed-weight book, to the last bp of cost
+    n8, m8 = 80, 20
+    x8 = rng.normal(0, 1, (n8, m8))
+    inu8 = np.ones((n8, m8), dtype=bool)
+    fu8 = rng.normal(0, 1e-4, (n8, m8))
+    held8, traded8 = holdings(x8, inu8, 0, 7, 0.2)
+    fixed = -(held8 * fu8).sum(axis=1) - traded8 * 9 / 2 / 1e4
+    R8 = bh_core(x8, inu8, np.zeros((n8, m8)), fu8, 0)
+    d8 = float(np.max(np.abs(R8["net"] - fixed)))
+    oks.append((f"drifting positions with no price moves = the fixed-weight book: largest difference {d8:.0e} (expect 0)",
+                d8 < 1e-15))
+
+    # 9) a long that rises 10% on days 1-3, held by the tranches that entered on days 0, 1 and 2: positions earn
+    #    w x (0.331 + 0.21 + 0.1) = 0.641 w, fixed weights w x (0.3 + 0.2 + 0.1) = 0.6 w
+    x9 = np.tile(np.arange(10, dtype=float), (12, 1))          # coins 8, 9 always long; 0, 1 always short
+    inu9 = np.ones((12, 10), dtype=bool)
+    pr9 = np.zeros((12, 10))
+    pr9[1:4, 9] = 0.10
+    R9 = bh_core(x9, inu9, pr9, np.zeros((12, 10)), 0, hold=7, q=0.2, cost_bp=0.0)
+    w = 0.5 / 2 / 7                                              # a tranche's seventh of half the capital, 2 coins a side
+    got = R9["pc"][1:4, 9].sum()
+    oks.append((f"held long through +10% x 3: {got / w:.3f} x one tranche's size (expect 0.641; fixed weights 0.600)",
+                abs(got / w - 0.641) < 1e-12))
+
+    # 10) trim at 2x: a short whose coin doubles in a day is cut back to twice its first size, and pays for the cut
+    pr10 = np.zeros((12, 10))
+    pr10[1, 0] = 1.5                                             # coin 0 (short) +150%: 2.5x its first size
+    R10 = bh_core(x9, inu9, pr10, np.zeros((12, 10)), 0, hold=7, q=0.2, cost_bp=10.0, cap=2.0)
+    e = R10["expo"][2, 0]                                        # tranche 0 trimmed to 2w, plus tranche 1's fresh w
+    want = (4 * w + 0.5 * w) * 10 / 2 / 1e4                      # tranche 1 opens 4 coins at w, tranche 0 cuts 0.5 w
+    oks.append((f"trim at 2x: the short the day after +150% is {e / -w:.2f} w (expect 3.00 = 2 trimmed + 1 new), "
+                f"{R10['trims']} trim(s), that day's cost {1e4 * R10['cost'][1]:.4f} bp (expect {1e4 * want:.4f})",
+                abs(e / -w - 3.0) < 1e-12 and R10["trims"] == 1 and abs(R10["cost"][1] - want) < 1e-15))
+
+    # 11) stop at 1%: the same short is closed after its loss passes 1% of capital, and earns nothing after
+    pr11 = np.zeros((12, 10))
+    pr11[1, 0], pr11[2, 0] = 1.0, 0.5
+    R11 = bh_core(x9, inu9, pr11, np.zeros((12, 10)), 0, hold=7, q=0.2, cost_bp=0.0, stop=0.01)
+    after = R11["pc"][2, 0]
+    oks.append((f"stop at 1%: loss on the day {100 * R11['pc'][1, 0]:.2f}% of capital (expect {-100 * w:.2f}), then "
+                f"{R11['expo'][2, 0] / -w:.2f} w short the next day (expect 1.00: only the tranche that opened since)",
+                abs(R11["pc"][1, 0] + w) < 1e-12 and R11["stops"] >= 1 and abs(R11["expo"][2, 0] / -w - 1) < 1e-12
+                and abs(after - R11["expo"][2, 0] * 0.5) < 1e-12))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -757,7 +1018,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("report", "selftest"):
+    for name in ("report", "checks", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--strategy", default="research/crowd_strategy.py", help="path to crowd_strategy.py")
         p.add_argument("--data", default="~/binance-data", help="the binance-data folder crowd_strategy reads")
@@ -778,7 +1039,7 @@ def main() -> int:
         p.add_argument("--carry-const", type=float, default=12.0, help="%%/yr for the constant-carry blends")
         p.add_argument("--out", default="~/hma_data/crowd")
     a = ap.parse_args()
-    return {"report": cmd_report, "selftest": cmd_selftest}[a.cmd](a)
+    return {"report": cmd_report, "checks": cmd_checks, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
