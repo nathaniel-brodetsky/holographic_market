@@ -12,6 +12,8 @@ trendlab.py -- trend following on Binance USDT perps, daily, on the files fundsp
             luck once the number of tries is counted (deflated Sharpe)
   stress    the combined book under events its history does not contain: an exchange failing (with the trend book on
             the same exchange or another), a stablecoin losing its peg, funding running against the carry book
+  compare   perp files against spot files for the same coins and days: the prices, then the book on each at every
+            trading weekday and as tranches (how much the result rests on the day of the week it trades)
   blend     the chosen trend book next to the carry book (carryrisk margin --capital-musd saves its equity curves):
             correlation, and every split of capital between the two at each trend volatility target
   selftest  synthetic data with known answers
@@ -143,13 +145,18 @@ def shape_signal(S: pd.DataFrame, F: pd.DataFrame, mode: str) -> pd.DataFrame:
 
 def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls", cost_bp: float = 5.0,
               max_gross: float = 4.0, max_w: float = 0.5, port_span: int = 60, fast: int = 0, kind: str = "tsmom",
-              regime: bool = False, rebal: int = 1, ensemble: list | None = None) -> dict:
+              regime: bool = False, rebal: int = 1, ensemble: list | None = None, phase="start") -> dict:
     """Weights set at each day's close from data up to that close, held over the next day. Every coin gets the same
     risk (signal / its volatility), averaged over the coins that can trade; the book is scaled so that its own past
     volatility (std of its unscaled daily returns over the last port_span days) hits vol_target; gross and single-coin
     weights are capped. Daily P&L = sum w x (return - funding paid by a long) - cost x |change of weight|.
     regime: a coin other than BTC is held long only while BTC's own signal is up, short only while it is down.
-    rebal: weights are changed only every rebal days (held in between)."""
+    rebal: weights are changed only every rebal days (held in between). phase picks the trading days:
+      "start"  every rebal-th row counted from the first row of the data (the old rule: the weekday then depends on
+               where the file starts, so two files of the same prices can trade on different days)
+      0..N-1   calendar days: day number since 1970-01-01 modulo rebal == phase (with 7: 0 Thursday ... 4 Monday)
+      "all"    tranches: rebal sub-books, one per phase, each on 1/rebal of the capital; the result does not depend
+               on which weekday happens to be the trading day"""
     P, F = D["P"], D["F"]
     if ensemble:                                               # several signals averaged into one book
         parts = [signals(P, lb, fast=fast, kind=kd) for kd, lb in ensemble]
@@ -158,7 +165,7 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     else:
         S, va = signals(P, lookbacks, fast=fast, kind=kind)
     S = shape_signal(S, F, mode)
-    if regime and "BTC" in S.columns:
+    if regime and "BTC" in S.columns and S.shape[1] > 1:
         b = S["BTC"]
         alts = [c for c in S.columns if c != "BTC"]
         A = S[alts]
@@ -180,8 +187,7 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     g = W.abs().sum(axis=1)
     W = W.mul(np.minimum(1.0, max_gross / g.replace(0, np.nan)).fillna(0.0), axis=0)
     if rebal > 1:                                              # trade only every rebal days, hold in between
-        on = pd.Series(np.arange(len(W)) % rebal == 0, index=W.index)
-        W = W.where(on, np.nan).ffill().fillna(0.0)
+        W = _rebalance(W, rebal, phase)
         g = W.abs().sum(axis=1)
     Wl = W.shift(1).fillna(0.0)                                # what is held over each day
     gross_ret = (Wl * r).sum(axis=1)
@@ -192,6 +198,37 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     ret = ret.iloc[first + 1:]
     return {"ret": ret, "W": W.iloc[first:], "price": gross_ret.iloc[first + 1:], "fund": fund.iloc[first + 1:],
             "cost": trade.iloc[first + 1:], "gross": g.iloc[first:]}
+
+
+def _daynum(idx: pd.DatetimeIndex) -> np.ndarray:
+    return np.asarray((idx - pd.Timestamp("1970-01-01", tz=idx.tz)) // pd.Timedelta(days=1))   # 1970-01-01: Thursday
+
+
+def _hold(W: pd.DataFrame, on: np.ndarray) -> pd.DataFrame:
+    """Weights only on the days in `on`, held in between (flat before the first)."""
+    return W.where(np.broadcast_to(on[:, None], W.shape)).ffill().fillna(0.0)
+
+
+def _rebalance(W: pd.DataFrame, rebal: int, phase) -> pd.DataFrame:
+    if phase == "start":
+        return _hold(W, np.arange(len(W)) % rebal == 0)
+    dn = _daynum(W.index)
+    if phase == "all":
+        return sum(_hold(W, dn % rebal == p) for p in range(rebal)) / rebal
+    return _hold(W, dn % rebal == int(phase) % rebal)
+
+
+def phase_name(p, rebal: int) -> str:
+    if p in ("start", "all"):
+        return {"start": "counted from the first row", "all": f"{rebal} tranches"}[p]
+    if rebal == 7:
+        return (pd.Timestamp("1970-01-01") + pd.Timedelta(days=int(p))).day_name()
+    return f"day % {rebal} == {p}"
+
+
+def _phase(a):
+    s = str(getattr(a, "rebal_phase", "start")).strip().lower()
+    return s if s in ("start", "all") else int(s)
 
 
 def stats(ret: pd.Series) -> dict:
@@ -247,11 +284,13 @@ def cmd_backtest(a) -> int:
     syms = _universe(a, root)
     D = load_daily(root, syms, a.since, a.min_days, a.file_kind, a.until)
     P = D["P"]
-    print(f"TREND  {P.shape[1]} Binance perps ({a.universe if not a.symbols else 'given'}), {P.index[0]:%Y-%m-%d} .. "
+    print(f"TREND  {P.shape[1]} Binance {a.file_kind} ({a.universe if not a.symbols else 'given'}), {P.index[0]:%Y-%m-%d} .. "
           f"{P.index[-1]:%Y-%m-%d}; daily; signal = average over the lookbacks of the L-day return / its expected "
           f"size, clipped; equal risk per coin; book scaled to the vol target on its own past 60 d; gross <= "
           f"{a.max_gross:g}x, one coin <= {a.max_w:g}x; cost {a.cost_bp:g} bp per side; funding paid"
-          f"{f'; volatility = the larger of 60 d and {a.fast_span} d' if a.fast_span else ''}.\n"
+          f"{f'; volatility = the larger of 60 d and {a.fast_span} d' if a.fast_span else ''}"
+          f"{'; BTC regime' if a.regime else ''}"
+          f"{f'; trades every {a.rebal_days} d ({phase_name(_phase(a), a.rebal_days)})' if a.rebal_days > 1 else ''}.\n"
           f"   Returns on capital, no risk-free rate taken off. Coins: {', '.join(P.columns[:40])}"
           f"{' ...' if P.shape[1] > 40 else ''}")
     sets = [[0]] if a.ensemble else _lb_sets(a.lookbacks)       # an ensemble carries its own lookbacks
@@ -265,7 +304,7 @@ def cmd_backtest(a) -> int:
         for md in modes:
             for vt in vts:
                 R = run_trend(D, lbs, vt, md, a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span, kind=a.signal,
-                              regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a))
+                              regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a), phase=_phase(a))
                 ret = R["ret"]
                 if split is None and len(ret):
                     split = ret.index[0] + (ret.index[-1] - ret.index[0]) / 2
@@ -299,7 +338,8 @@ def cmd_backtest(a) -> int:
     w = w[w != 0].sort_values()
     print(f"\n4. the chosen book today ({R['W'].index[-1]:%Y-%m-%d}): gross {w.abs().sum():.2f}x, net {w.sum():+.2f}x; "
           f"largest weights")
-    print(pd.concat([w.head(5), w.tail(5)]).to_frame("weight").T.to_string())
+    w = w.reindex(w.abs().sort_values(ascending=False).index[:10]).sort_values()
+    print(w.to_frame("weight").T.to_string())
     if a.out:
         out = Path(a.out).expanduser()
         out.mkdir(parents=True, exist_ok=True)
@@ -344,12 +384,13 @@ def cmd_search(a) -> int:
     print(f"SEARCH  {len(combos)} variants fixed in advance ({'; '.join(f'{k}: {SEARCH[k]}' for k in keys)}), "
           f"{D['P'].shape[1]} coins, vol target {100 * vt:g}%, fast vol {a.fast_span} d, cost {a.cost_bp:g} bp.\n"
           "   signals: " + "; ".join(f"{k} = {v}" for k, v in SIGNALS.items()) + ".\n   regime = coins other than BTC "
-          "only long while BTC's own signal is up, only short while it is down; rebal_d = days between trades.", flush=True)
+          "only long while BTC's own signal is up, only short while it is down; rebal_d = days between trades "
+          f"({'tranches: one sub-book per trading day' if _phase(a) == 'all' else phase_name(_phase(a), 7)}).", flush=True)
     rows, rets = [], {}
     split, since22 = None, pd.Timestamp("2022-01-01")
     for i, c in enumerate(combos):
         R = run_trend(D, [int(x) for x in c["lookbacks"].split(",")], vt, c["mode"], a.cost_bp, a.max_gross, a.max_w,
-                      fast=a.fast_span, kind=c["signal"], regime=c["regime"], rebal=c["rebal_d"])
+                      fast=a.fast_span, kind=c["signal"], regime=c["regime"], rebal=c["rebal_d"], phase=_phase(a))
         ret = R["ret"]
         if split is None and len(ret):
             split = ret.index[0] + (ret.index[-1] - ret.index[0]) / 2
@@ -399,7 +440,7 @@ def cmd_search(a) -> int:
 def blend_table(rc: pd.Series, rt: pd.Series, shares: list[float]) -> pd.DataFrame:
     """Capital split: a share in the carry book, the rest in the trend book (each run on its own capital), rebalanced
     daily: r = s x carry + (1 - s) x trend, over the days both exist."""
-    J = pd.concat([rc.rename("c"), rt.rename("t")], axis=1).dropna()
+    J = pd.concat([rc.rename("c"), rt.rename("t")], axis=1, sort=True).dropna()
     rows = []
     for s in shares:
         st = stats(s * J.c + (1 - s) * J.t)
@@ -450,14 +491,16 @@ def cmd_blend(a) -> int:
     lbs = _lb_sets(a.lookbacks)[0]
     shares = [float(x) for x in a.shares.split(",")]
     tdesc = f"ensemble {a.ensemble}" if a.ensemble else f"{a.signal}, lookbacks {','.join(map(str, lbs))} d"
+    if a.rebal_days > 1:
+        tdesc += f", trades every {a.rebal_days} d ({phase_name(_phase(a), a.rebal_days)})"
     print(f"BLEND  carry = {col} ({rc.index[0]:%Y-%m-%d} .. {rc.index[-1]:%Y-%m-%d}); trend = "
           f"{tdesc}, {a.modes.split(',')[0]}, {D['P'].shape[1]} coins. Capital split between the two "
           f"books, each on its own capital, rebalanced daily. Over the days both exist; no risk-free rate taken off.")
     out_rows, eqs = [], {}
     for vt in (float(x) / 100 for x in a.vol_targets.split(",")):
         rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span,
-                       kind=a.signal, regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a))["ret"]
-        J = pd.concat([rc, rt], axis=1).dropna()
+                       kind=a.signal, regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a), phase=_phase(a))["ret"]
+        J = pd.concat([rc, rt], axis=1, sort=True).dropna()
         corr = J.corr().iloc[0, 1] if len(J) > 30 and J.iloc[:, 0].std() > 0 else np.nan
         sw, sa = stats(J.iloc[:, 1]), stats(rt)
         print(f"\n   trend alone at {100 * vt:g}% vol: over the blend's days Sharpe {sw.get('sharpe', np.nan):.2f}, "
@@ -473,6 +516,8 @@ def cmd_blend(a) -> int:
         print(f"   daily correlation with carry {corr:+.2f}; on the trend book's worst 5% of days the carry book made "
               f"{100 * J.iloc[:, 0][bad].mean():+.3f}% a day on average")
     B = pd.concat(out_rows, ignore_index=True)
+    if "maxDD%" not in B.columns:
+        raise SystemExit("the carry and trend series do not overlap by 30 days: nothing to blend")
     print("\n1. every split")
     print(B.to_string(index=False))
     for lim in (10, 20, 30):
@@ -500,8 +545,8 @@ def cmd_stress(a) -> int:
     rc, desc = carry_returns(a, D["P"].index)
     vt = float(a.vol_targets.split(",")[0]) / 100
     rt = run_trend(D, _lb_sets(a.lookbacks)[0], vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w,
-                   fast=a.fast_span, kind=a.signal, regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a))["ret"]
-    J = pd.concat([rc.rename("c"), rt.rename("t")], axis=1).dropna()
+                   fast=a.fast_span, kind=a.signal, regime=a.regime, rebal=a.rebal_days, ensemble=_ensemble(a), phase=_phase(a))["ret"]
+    J = pd.concat([rc.rename("c"), rt.rename("t")], axis=1, sort=True).dropna()
     hl, rec, nk = a.hl_share, a.recovery / 100, a.naked_move / 100
     L2 = a.carry_lev / 2                                       # carry notional per leg, x carry capital
     print(f"STRESS  the combined book: carry ({desc}) at {a.carry_lev:g}x with {100 * hl:g}% of its capital on "
@@ -532,6 +577,94 @@ def cmd_stress(a) -> int:
         out = Path(a.out).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(rows).to_csv(out / "stress_combined.csv", index=False)
+    return 0
+
+
+# ── compare: perp against spot, and how much the trading weekday matters ──────────────────────────────────────────
+def cmd_compare(a) -> int:
+    """The same coins over the same days from the perp files and from the spot files: first the prices themselves,
+    then the book on each at every trading weekday and as tranches. Prices that agree and books that do not would
+    mean the result rests on the trading day rather than on the prices."""
+    _fmt()
+    root = Path(a.data).expanduser()
+    since = a.since or "2020-01-01"
+    want = [x.strip() for x in a.symbols.split(",") if x.strip()] if a.symbols else MAJORS.split(",")
+    have = lambda k: {p.name.split(f"_{k}1h")[0] for p in root.glob(f"*_{k}1h.csv.gz")}
+    syms = [b for b in want if b in have("perp") and b in have("spot")]
+    if not syms:
+        raise SystemExit(f"no coin has both _perp1h and _spot1h files under {root}")
+    Dp = load_daily(root, syms, since, a.min_days, "perp", a.until)
+    Ds = load_daily(root, syms, since, a.min_days, "spot", a.until)
+    cols = [c for c in Dp["P"].columns if c in Ds["P"].columns]
+    days = Dp["P"].index.intersection(Ds["P"].index)
+    Pp, Ps = Dp["P"].loc[days, cols], Ds["P"].loc[days, cols]
+    Dp = {"P": Pp, "F": Dp["F"].loc[days, cols]}
+    Ds = {"P": Ps, "F": pd.DataFrame(0.0, index=days, columns=cols)}
+    n = a.rebal_days if a.rebal_days > 1 else 7
+    vt = float(a.vol_targets.split(",")[0]) / 100
+    md = a.modes.split(",")[0]
+    print(f"COMPARE  {len(cols)} coins, {days[0]:%Y-%m-%d} .. {days[-1]:%Y-%m-%d}, perp files against spot files "
+          f"(daily close = the last hourly close of the UTC day); the book: {a.ensemble or a.signal}, {md}, vol target "
+          f"{100 * vt:g}%{', BTC regime' if a.regime else ''}, fast vol {a.fast_span} d, trades every {n} d.")
+
+    rows = []
+    for c in cols:
+        x, y = Pp[c], Ps[c]
+        ok = x.notna() & y.notna()
+        gap = (x[ok] / y[ok] - 1) * 100
+        rx, ry = np.log(x[ok]).diff(), np.log(y[ok]).diff()
+        rows.append({"coin": c, "days": int(ok.sum()), "return corr": rx.corr(ry),
+                     "median |gap|%": gap.abs().median(), "max |gap|%": gap.abs().max(),
+                     "on": f"{gap.abs().idxmax():%Y-%m-%d}" if len(gap) else "",
+                     "days |gap|>2%": int((gap.abs() > 2).sum()),
+                     "perp %/yr": 100 * ((x[ok].iloc[-1] / x[ok].iloc[0]) ** (365 / max(ok.sum(), 1)) - 1),
+                     "spot %/yr": 100 * ((y[ok].iloc[-1] / y[ok].iloc[0]) ** (365 / max(ok.sum(), 1)) - 1)})
+    C = pd.DataFrame(rows)
+    print("\n1. the prices: daily log returns perp vs spot, and the gap between the two closes")
+    print(C.to_string(index=False))
+    bad = C[(C["return corr"] < 0.99) | (C["max |gap|%"] > 5)]
+    print("   every coin agrees (return corr >= 0.99, gap never above 5%)" if bad.empty else
+          f"   CHECK: {', '.join(bad.coin)} disagree (corr below 0.99 or a gap above 5%): those files differ")
+
+    lbs = [0] if a.ensemble else _lb_sets(a.lookbacks)[0]
+
+    def book(D, ph):
+        return run_trend(D, lbs, vt, md, a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span, kind=a.signal,
+                         regime=a.regime, rebal=n, ensemble=_ensemble(a), phase=ph)
+
+    phases = list(range(n)) + ["all"]
+    rp, rs, out = {}, {}, []
+    for ph in phases:
+        Rp, Rs = book(Dp, ph), book(Ds, ph)
+        rp[ph], rs[ph] = Rp["ret"], Rs["ret"]
+        J = pd.concat([Rp["ret"], Rs["ret"]], axis=1, sort=True).dropna()
+        sp, ss = stats(Rp["ret"]), stats(Rs["ret"])
+        out.append({"trades on": phase_name(ph, n), "perp sharpe": sp.get("sharpe"), "perp %/yr": sp.get("%/yr"),
+                    "perp maxDD%": sp.get("maxDD%"), "spot sharpe": ss.get("sharpe"), "spot %/yr": ss.get("%/yr"),
+                    "spot maxDD%": ss.get("maxDD%"), "perp vs spot corr": J.corr().iloc[0, 1],
+                    "funding %/yr": 100 * Rp["fund"].sum() / max(len(Rp["ret"]) / 365, 1e-9)})
+    O = pd.DataFrame(out)
+    print(f"\n2. the book on each set of prices, at each trading weekday and as {n} tranches (perp vs spot corr = daily "
+          f"returns of the two books on the same days)")
+    print(O.to_string(index=False))
+
+    R = pd.DataFrame({phase_name(p, n): rp[p] for p in phases}).dropna()
+    one = [phase_name(p, n) for p in range(n)]
+    cm = R[one].corr().to_numpy()
+    off = cm[~np.eye(len(one), dtype=bool)]
+    print(f"\n3. how much the weekday matters, on perps: daily return correlation between two weekdays: average "
+          f"{off.mean():.2f}, lowest {off.min():.2f}; Sharpe from {O['perp sharpe'].iloc[:n].min():.2f} to "
+          f"{O['perp sharpe'].iloc[:n].max():.2f}, tranches {O['perp sharpe'].iloc[n]:.2f}")
+    Y = R.groupby(R.index.year).apply(lambda x: 100 * ((1 + x).prod() - 1))
+    Y["spread"] = Y[one].max(axis=1) - Y[one].min(axis=1)
+    print("   return by calendar year, %, at each weekday:")
+    print(Y.to_string())
+    if a.out:
+        out_d = Path(a.out).expanduser()
+        out_d.mkdir(parents=True, exist_ok=True)
+        C.to_csv(out_d / "compare_prices.csv", index=False)
+        O.to_csv(out_d / "compare_books.csv", index=False)
+        R.to_csv(out_d / "compare_returns_perp.csv")
     return 0
 
 
@@ -689,6 +822,28 @@ def cmd_selftest(a) -> int:
     oks.append((f"fast volatility: gross in the 10 days after a volatility jump {g1:.2f}x with it, {g0:.2f}x without (expect "
                 f"lower with it)", g1 < 0.8 * g0))
 
+    # 17) trading days on the calendar: the same prices read from a file that starts 3 days later trade on the same
+    #     days and end up with the same weights; counted from the first row (the old rule) they do not
+    Dl = {"P": D3["P"].iloc[3:], "F": D3["F"].iloc[3:]}
+    Wc0, Wc1 = (run_trend(D, [20, 40], 0.3, rebal=7, phase=2)["W"] for D in (D3, Dl))
+    Ws0, Ws1 = (run_trend(D, [20, 40], 0.3, rebal=7)["W"] for D in (D3, Dl))
+    tail = days[400:]
+    dc = float((Wc0.loc[tail] - Wc1.loc[tail]).abs().max().max())
+    ds = float((Ws0.loc[tail] - Ws1.loc[tail]).abs().max().max())
+    chg17 = Wc0.index[(Wc0.diff().abs().sum(axis=1) > 1e-12).to_numpy()][1:]
+    # what is left on the calendar is the volatility EWMA's memory of the 3 extra days, fading
+    ok17 = dc < 1e-5 and ds > 1e-3 and bool(np.all(_daynum(chg17) % 7 == 2))
+    oks.append((f"calendar trading days: a file 3 days shorter, largest weight difference {dc:.0e} on the calendar, "
+                f"{ds:.2f} counted from the first row (expect ~0, > 0); trades only on {phase_name(2, 7)}s", ok17))
+
+    # 18) tranches: the average of the 7 weekday books, so some of the book trades every day
+    Wall = run_trend(D3, [20, 40], 0.3, rebal=7, phase="all")["W"]
+    Wavg = sum(run_trend(D3, [20, 40], 0.3, rebal=7, phase=p)["W"].reindex(Wall.index).fillna(0.0) for p in range(7)) / 7
+    traded = float((Wall.diff().abs().sum(axis=1).iloc[200:] > 1e-12).mean())
+    ok18 = float((Wall - Wavg).abs().max().max()) < 1e-9 and traded > 0.95
+    oks.append((f"tranches: the book = the average of the 7 weekday books (difference "
+                f"{float((Wall - Wavg).abs().max().max()):.0e}); it trades on {100 * traded:.0f}% of days (expect ~100)", ok18))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -698,7 +853,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("backtest", "blend", "search", "stress", "selftest"):
+    for name in ("backtest", "blend", "search", "stress", "compare", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--data", default="~/hma_data/fundspread/binance")
         p.add_argument("--universe", default="all", choices=["all", "majors"])
@@ -721,6 +876,9 @@ def main() -> int:
                                                       "\"brk:5,10,20,40;ema:10,20,40,80\" (overrides --signal, "
                                                       "--lookbacks)")
         p.add_argument("--rebal-days", type=int, default=1, help="backtest/blend: days between trades")
+        p.add_argument("--rebal-phase", default="start", help="which days trade when --rebal-days > 1: start (every "
+                                                             "N-th row from the first: the old rule), all (N tranches, "
+                                                             "one per weekday), or 0..N-1 (calendar; with 7, 4 = Monday)")
         p.add_argument("--fast-span", type=int, default=0, help="also a fast volatility estimate over this many days; "
                                                                 "sizes use the larger of the two (0 = off), e.g. 10")
         p.add_argument("--carry-file", default="~/hma_data/carryrisk/margin_curve_equity.csv")
@@ -745,7 +903,7 @@ def main() -> int:
     if a.out in ("", "none"):
         a.out = ""
     return {"backtest": cmd_backtest, "blend": cmd_blend, "search": cmd_search, "stress": cmd_stress,
-            "selftest": cmd_selftest}[a.cmd](a)
+            "compare": cmd_compare, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
