@@ -71,12 +71,14 @@ def load_daily(root: Path, symbols: list[str], since: str = "", min_days: int = 
 
 
 # ── the book ────────────────────────────────────────────────────────────────────────────────────────────────────
-def signals(P: pd.DataFrame, lookbacks: list[int], vol_span: int = 60, min_hist: int = 90) -> tuple:
+def signals(P: pd.DataFrame, lookbacks: list[int], vol_span: int = 60, min_hist: int = 90, fast: int = 0) -> tuple:
     """Per coin and day (using closes up to that day only): the average over lookbacks of the log return over L days
     divided by its expected size (daily volatility x sqrt L), clipped to +-2 and halved, so the signal is in [-1, 1];
     and the coin's annual volatility (EWMA of daily log returns). NaN until min_hist days of history."""
     lr = np.log(P / P.shift(1))
     sd = lr.ewm(span=vol_span, min_periods=30).std()
+    if fast > 0:                                               # the larger of the slow and the fast estimate:
+        sd = np.fmax(sd, lr.ewm(span=fast, min_periods=min(fast, 30)).std())   # cuts size as soon as a coin wakes up
     S = None
     for L in lookbacks:
         z = (np.log(P / P.shift(L)) / (sd * np.sqrt(L))).clip(-2, 2) / 2
@@ -88,13 +90,13 @@ def signals(P: pd.DataFrame, lookbacks: list[int], vol_span: int = 60, min_hist:
 
 
 def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls", cost_bp: float = 5.0,
-              max_gross: float = 4.0, max_w: float = 0.5, port_span: int = 60) -> dict:
+              max_gross: float = 4.0, max_w: float = 0.5, port_span: int = 60, fast: int = 0) -> dict:
     """Weights set at each day's close from data up to that close, held over the next day. Every coin gets the same
     risk (signal / its volatility), averaged over the coins that can trade; the book is scaled so that its own past
     volatility (std of its unscaled daily returns over the last port_span days) hits vol_target; gross and single-coin
     weights are capped. Daily P&L = sum w x (return - funding paid by a long) - cost x |change of weight|."""
     P, F = D["P"], D["F"]
-    S, va = signals(P, lookbacks)
+    S, va = signals(P, lookbacks, fast=fast)
     if mode == "lo":
         S = S.clip(lower=0)
     raw = (S / va).replace([np.inf, -np.inf], np.nan)
@@ -104,6 +106,8 @@ def run_trend(D: dict, lookbacks: list[int], vol_target: float, mode: str = "ls"
     f = F.fillna(0.0)
     unscaled = (raw.shift(1) * (r - f)).sum(axis=1)            # yesterday's raw weights on today's move
     pv = unscaled.rolling(port_span, min_periods=30).std() * np.sqrt(365)
+    if fast > 0:                                               # the book's own vol: the larger of slow and fast
+        pv = np.fmax(pv, unscaled.rolling(fast, min_periods=min(fast, 10)).std() * np.sqrt(365))
     k = (vol_target / pv).replace([np.inf, -np.inf], np.nan).fillna(0.0)
     W = raw.mul(k, axis=0).clip(-max_w, max_w)
     g = W.abs().sum(axis=1)
@@ -161,7 +165,8 @@ def cmd_backtest(a) -> int:
     print(f"TREND  {P.shape[1]} Binance perps ({a.universe if not a.symbols else 'given'}), {P.index[0]:%Y-%m-%d} .. "
           f"{P.index[-1]:%Y-%m-%d}; daily; signal = average over the lookbacks of the L-day return / its expected "
           f"size, clipped; equal risk per coin; book scaled to the vol target on its own past 60 d; gross <= "
-          f"{a.max_gross:g}x, one coin <= {a.max_w:g}x; cost {a.cost_bp:g} bp per side; funding paid.\n"
+          f"{a.max_gross:g}x, one coin <= {a.max_w:g}x; cost {a.cost_bp:g} bp per side; funding paid"
+          f"{f'; volatility = the larger of 60 d and {a.fast_span} d' if a.fast_span else ''}.\n"
           f"   Returns on capital, no risk-free rate taken off. Coins: {', '.join(P.columns[:40])}"
           f"{' ...' if P.shape[1] > 40 else ''}")
     sets = _lb_sets(a.lookbacks)
@@ -172,7 +177,7 @@ def cmd_backtest(a) -> int:
     for lbs in sets:
         for md in modes:
             for vt in vts:
-                R = run_trend(D, lbs, vt, md, a.cost_bp, a.max_gross, a.max_w)
+                R = run_trend(D, lbs, vt, md, a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span)
                 ret = R["ret"]
                 if split is None and len(ret):
                     split = ret.index[0] + (ret.index[-1] - ret.index[0]) / 2
@@ -253,7 +258,7 @@ def cmd_blend(a) -> int:
           f"books, each on its own capital, rebalanced daily. Over the days both exist; no risk-free rate taken off.")
     out_rows = []
     for vt in (float(x) / 100 for x in a.vol_targets.split(",")):
-        rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w)["ret"]
+        rt = run_trend(D, lbs, vt, a.modes.split(",")[0], a.cost_bp, a.max_gross, a.max_w, fast=a.fast_span)["ret"]
         J = pd.concat([rc, rt], axis=1).dropna()
         corr = J.corr().iloc[0, 1] if len(J) > 30 and J.iloc[:, 0].std() > 0 else np.nan
         sw, sa = stats(J.iloc[:, 1]), stats(rt)
@@ -341,6 +346,17 @@ def cmd_selftest(a) -> int:
                 f"{T6.loc[1.0, 'vol%/yr']:.2f} (expect 19.2, 9.6, 0.00)", abs(T6.loc[0.5, "vol%/yr"] * 2 -
                 T6.loc[0.0, "vol%/yr"]) < 1e-6 and T6.loc[1.0, "vol%/yr"] < 1e-9))
 
+    # 7) a fast volatility estimate: after the noise triples, the book's weights shrink sooner with it than without
+    Pv = Pm.copy()
+    jump = rng.normal(0, 0.09, (100, 12))
+    Pv.iloc[700:800] = (Pm.iloc[699].to_numpy() * np.exp(np.cumsum(jump, axis=0)))
+    Pv.iloc[800:] = Pv.iloc[799].to_numpy() * (Pm.iloc[800:] / Pm.iloc[799]).to_numpy()
+    Dv = {"P": Pv, "F": D3["F"]}
+    g0 = run_trend(Dv, [20, 40], 0.3, max_gross=50, max_w=50)["gross"].loc[days[705]:days[715]].mean()
+    g1 = run_trend(Dv, [20, 40], 0.3, max_gross=50, max_w=50, fast=5)["gross"].loc[days[705]:days[715]].mean()
+    oks.append((f"fast volatility: gross in the 10 days after a volatility jump {g1:.2f}x with it, {g0:.2f}x without (expect "
+                f"lower with it)", g1 < 0.8 * g0))
+
     for s, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -365,6 +381,8 @@ def main() -> int:
         p.add_argument("--cost-bp", type=float, default=5.0, help="trading cost per side, bp of the weight changed")
         p.add_argument("--max-gross", type=float, default=4.0)
         p.add_argument("--max-w", type=float, default=0.5, help="largest weight in one coin, x capital")
+        p.add_argument("--fast-span", type=int, default=0, help="also a fast volatility estimate over this many days; "
+                                                                "sizes use the larger of the two (0 = off), e.g. 10")
         p.add_argument("--carry-file", default="~/hma_data/carryrisk/margin_curve_equity.csv")
         p.add_argument("--carry-col", default="", help="blend: which carry run (default: the first column)")
         p.add_argument("--carry-const", type=float, default=None, help="blend: instead of the file, a carry book that "
