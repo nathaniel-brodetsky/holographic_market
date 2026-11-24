@@ -1023,7 +1023,7 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
     def capf(fd):
         c = fd * B["THIN"]
         return np.minimum(c, a.max_oi * oip) if oip is not None else c
-    rows = []
+    rows, eqs = [], {}
     for fd in fds:
         Bf = dict(B, CAP=capf(fd)) if fill else B
         for L in levs:
@@ -1032,6 +1032,7 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
                     r = run_margin(Bf, L, a.focus_rebalance_h, a.focus_delay_h, mmr, fee, cost, a.focus_trigger, wick,
                                    a.reentry_h, a.naked_h, a.resize_h, a.band, sp, a.cross, W, a.max_weight, None,
                                    K * 1e6, Y, fill, *_collateral(a))
+                    eqs[(L, Y, K, fd if fill else np.nan)] = r["_eq"]
                     rows.append({"lev": L, "impact Y": Y, "capital $M": K, "fill days": fd, "cap%/yr": r["cap%/yr"],
                                  "$M/yr": K * r["cap%/yr"] / 100, **cap_stats(r["_eq"]), "maxDD_cap%": r["maxDD_cap%"],
                                  "min_margin%": np.nanmin([r[mgk], r[mlk]]), "liq": len(r["_events"]),
@@ -1061,6 +1062,21 @@ def margin_curve(a, B: dict, W: np.ndarray | None, caps: list[float], info: dict
         print(f"   {L:g}x, Y {Y:g}: " + ", ".join(parts) + f"; most dollars {best['$M/yr']:,.2f} $M a year at "
               f"{best['capital $M']:,.2f} $M ({best['cap%/yr']:.1f}%)")
     _save(a, "margin_curve", C.set_index(keys))
+    if a.out and len(F):                                       # daily equity of the frontier, for trendlab blend
+        cols = {}
+        for _, row in F.iterrows():
+            L_, Y_, K_ = float(row["lev"]), float(row["impact Y"]), float(row["capital $M"])
+            e = eqs.get((L_, Y_, K_, float(row["fill days"]) if fill else np.nan))
+            if e is None and not fill:
+                e = next((v for (l2, y2, k2, _f), v in eqs.items() if (l2, y2, k2) == (L_, Y_, K_)), None)
+            if e is not None:
+                cols[f"lev{L_:g}_Y{Y_:g}_cap{K_:g}"] = e.groupby(e.index.floor("D")).last()
+        if cols:
+            out = Path(a.out).expanduser()
+            out.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(cols).to_csv(out / "margin_curve_equity.csv")
+            print(f"\n   daily equity of the frontier saved: {out / 'margin_curve_equity.csv'} (columns "
+                  f"{', '.join(cols)})")
     if fill and len(F):
         up = _universe_path(a, B["lagger"])
         U = pd.read_csv(up).drop_duplicates("base").set_index("base") if up is not None else None
