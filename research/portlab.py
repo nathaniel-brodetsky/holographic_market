@@ -24,7 +24,8 @@ end of October). Beyond that, a walk-forward run re-picks the sleeve each quarte
 wide: six families of books instead of two -- trend on the 13 majors, trend on the alts, the crowd book on the 50 most
 traded coins, on the 150 most traded, on the 51st-150th only, and listing age -- each family either its variants
 averaged or its dev-best variant; every subset of families on equal risk, scaled up to 80% volatility (at most --kmax);
-the price of 40-90% a year in drawdown, leverage, and market impact at $0.25M-$10M.
+the price of 40-90% a year in drawdown, leverage, and market impact at $0.25M-$10M. A crowd family is left out when the
+metrics data covers too few of its coins; metrics-days lists the (coin, day) files to download for the wide universe.
 
 Nothing here sends orders.
 """
@@ -757,6 +758,41 @@ def cmd_wide(a) -> int:
 
 
 # ── selftest ───────────────────────────────────────────────────────────────────────────────────────────────────
+def cmd_metrics_days(a) -> int:
+    """The (symbol, day) pairs whose Binance metrics file the wide universe needs and the folder does not have yet,
+    as a days file for marketlab's scripts/fetch_metrics.py. The universe on a day is the --top-wide coins by quote
+    volume over the 30 days to that day (crowdlab.universe), so the list never depends on later data."""
+    cs = cl.load_strategy(a.strategy)
+    root = Path(a.data).expanduser()
+    P = cl.load_panel(cs, root, a.dev_from, a.to, 1, Path(a.cache).expanduser(), False)
+    uw = cl.universe(P.close, P.qvol, a.top_wide)
+    i0 = P.dates.index(a.dev_from)
+    need, have, syms_new = [], 0, set()
+    for i in range(i0, len(P.dates)):
+        d = P.dates[i]
+        for j in np.flatnonzero(uw[i]):
+            sym = P.syms[j]
+            if (root / "um" / "metrics" / sym / f"{sym}-metrics-{d}.zip").exists():
+                have += 1
+            else:
+                need.append((sym, d))
+                if not (root / "um" / "metrics" / sym).is_dir():
+                    syms_new.add(sym)
+    out = Path(a.out_file).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", newline="") as f:
+        w = __import__("csv").writer(f)
+        w.writerow(("symbol", "day"))
+        w.writerows(need)
+    sizes = [z.stat().st_size for z in itertools.islice((root / "um" / "metrics").glob("*/*-metrics-*.zip"), 500)]
+    kb = np.mean(sizes) / 1024 if sizes else float("nan")
+    print(f"METRICS DAYS  the {a.top_wide} most traded coins each day (30-day quote volume to that day), "
+          f"{a.dev_from} .. {a.to}: {have + len(need):,} (coin, day) pairs; the folder has {have:,}, missing "
+          f"{len(need):,} over {len({x for x, _ in need})} coins ({len(syms_new)} with no metrics at all yet). "
+          f"At ~{kb:,.0f} KB a file that is ~{len(need) * kb / 1024 ** 2:,.1f} GB. Written to {out}")
+    return 0
+
+
 def cmd_selftest(a) -> int:
     oks = []
     rng = np.random.default_rng(4)
@@ -815,7 +851,7 @@ def cmd_selftest(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "wide", "selftest"):
+    for name in ("run", "wide", "metrics-days", "selftest"):
         p = sub.add_parser(name)
         p.add_argument("--strategy", default="research/crowd_strategy.py")
         p.add_argument("--data", default="~/projects/marketlab/binance-data")
@@ -839,8 +875,9 @@ def main() -> int:
         p.add_argument("--age-cap", type=float, default=2.0, help="wide: the listing-age book trims a position that "
                                                                   "drifts past this multiple of its size")
         p.add_argument("--out", default="~/hma_data/port")
+        p.add_argument("--out-file", default="~/hma_data/port/metrics_days_top150.csv", help="metrics-days: the list")
     a = ap.parse_args()
-    return {"run": cmd_run, "wide": cmd_wide, "selftest": cmd_selftest}[a.cmd](a)
+    return {"run": cmd_run, "wide": cmd_wide, "metrics-days": cmd_metrics_days, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
