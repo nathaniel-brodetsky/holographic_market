@@ -27,12 +27,16 @@ keep fixed weights while held. Nothing here sends orders.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cfut
 import csv
+import hashlib
 import io
 import itertools
 import math
 import sys
 import time
+import urllib.error
+import urllib.request
 import warnings
 import zipfile
 from pathlib import Path
@@ -849,6 +853,212 @@ def cmd_flush2(a) -> int:
     return 0
 
 
+# ── 1c. clock3: the settlement minute by minute ────────────────────────────────────────────────────────────────
+VISION_UM = "https://data.binance.vision/data/futures/um/daily/klines"
+MINUTE = 60_000
+
+
+def _get(url: str, timeout: float = 60, tries: int = 5) -> bytes | None:
+    err = None
+    for k in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            err = e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            err = e
+        time.sleep(min(30, 2 ** k))
+    raise RuntimeError(f"{url}: {err}")
+
+
+def fetch_minute_day(sym: str, day: str, root: Path, base: str = VISION_UM) -> str:
+    """One day of a USD-M perpetual's 1-minute klines from Binance Vision, checked against its checksum."""
+    name = f"{sym}-1m-{day}.zip"
+    dest = root / sym / name
+    if dest.exists():
+        return "have"
+    url = f"{base}/{sym}/1m/{name}"
+    body = _get(url)
+    if body is None:
+        return "missing"
+    chk = _get(url + ".CHECKSUM")
+    if chk is not None and hashlib.sha256(body).hexdigest() != chk.decode().split()[0].strip().lower():
+        raise RuntimeError(f"{name}: checksum mismatch")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".part")
+    tmp.write_bytes(body)
+    tmp.replace(dest)
+    return "ok"
+
+
+def minute_points(root: Path, need: dict) -> dict:
+    """need: (sym, day) -> set of minutes (since 1970) wanted; returns (sym, minute) -> (open, close)."""
+    out = {}
+    for (sym, day), mins in need.items():
+        f = root / sym / f"{sym}-1m-{day}.zip"
+        if not f.exists():
+            continue
+        try:
+            with zipfile.ZipFile(f) as z:
+                text = z.read(next(x for x in z.namelist() if x.endswith(".csv"))).decode()
+        except (zipfile.BadZipFile, StopIteration, OSError):
+            continue
+        for r in csv.reader(io.StringIO(text)):
+            if r and r[0].isdigit():
+                t = int(r[0])
+                t = t // 1000 if t > 10**14 else t
+                m = t // MINUTE
+                if m in mins:
+                    out[(sym, m)] = (float(r[1]), float(r[4]))
+    return out
+
+
+def cmd_clock3(a) -> int:
+    cl._fmt()
+    t0 = time.time()
+    ctx = ctx_panel(a)
+    P, root = ctx["P"], ctx["root"]
+    day0 = (pd.Timestamp(P.dates[0]) - pd.Timestamp("1970-01-01")).days
+    h0, h1 = day0 * 24, (day0 + len(P.dates) + 1) * 24
+    inu = ctx["inu100"]
+    use = [j for j in range(len(P.syms)) if inu[ctx["start"]:, j].any()]
+    syms = [P.syms[j] for j in use]
+    H, _ = hourly_opens(root, syms, h0, h1, Path(a.cache).expanduser())
+    E = clock_frame(H, funding_events(root, syms, h0, h1), h0, inu[:, use], day0)
+    E = E[E.prev8 <= -5 / 1e4].copy()
+    E["sym"] = [syms[j] for j in E["j"]]
+    d = (E["T"].to_numpy() // 24) - day0
+    E["qv"] = P.qvol[d, np.array(use)[E["j"].to_numpy()]]
+    sig = pd.DataFrame(ctx["r"]).rolling(30, min_periods=20).std().to_numpy()
+    E["sig1h"] = sig[np.maximum(d - 1, 0), np.array(use)[E["j"].to_numpy()]] / np.sqrt(24)
+    M = E["T"].to_numpy() * 60                         # the settlement minute
+    offs = {"in 2h": -120, "in 1h": -60, "before": -1, "first": 0, "1m": 0, "5m": 4, "60m": 59}
+    need: dict = {}
+    for sym, m0 in zip(E["sym"], M):
+        for o in set(offs.values()):
+            for s_ in (sym, "BTCUSDT"):
+                m = m0 + o
+                day = str(pd.Timestamp(m * MINUTE, unit="ms").date())
+                need.setdefault((s_, day), set()).add(m)
+    mroot = Path(a.minute_root).expanduser()
+    jobs = sorted(need)
+    print(f"\n1c. CLOCK3  the clock2 events (previous print <= -5 bp an 8 hours), minute by minute: {len(E):,} prints; "
+          f"{len(jobs):,} coin-days of 1-minute klines (Binance Vision, checksummed, kept in {mroot}). Fetching what is "
+          f"missing ...", flush=True)
+    status, failed = {}, []
+    with cfut.ThreadPoolExecutor(max_workers=a.jobs) as pool:
+        futs = {pool.submit(fetch_minute_day, s_, dday, mroot): (s_, dday) for s_, dday in jobs}
+        for k, f in enumerate(cfut.as_completed(futs), 1):
+            try:
+                st = f.result()
+            except (RuntimeError, OSError) as e:
+                st = "failed"
+                failed.append(f"{futs[f]}: {e}")
+            status[st] = status.get(st, 0) + 1
+            if k % 2000 == 0 or k == len(jobs):
+                print(f"   {k}/{len(jobs)}: {dict(sorted(status.items()))} ({time.time() - t0:,.0f} s)", flush=True)
+    if failed:
+        print("   FAILED: " + "; ".join(failed[:5]))
+    px = minute_points(mroot, need)
+    print(f"   read the minutes ({time.time() - t0:,.0f} s)", flush=True)
+
+    def get(sym, m, k):                                 # k 0 = open, 1 = close
+        v = px.get((sym, m))
+        return v[k] if v else np.nan
+
+    cols = {}
+    for name, o in offs.items():
+        k = 0 if name in ("in 2h", "in 1h", "first") else 1
+        cols[name] = np.array([get(s_, m + o, k) for s_, m in zip(E["sym"], M)])
+        cols["btc " + name] = np.array([get("BTCUSDT", m + o, k) for m in M])
+    for k, v in cols.items():
+        E[k] = v
+    E = E.dropna(subset=list(cols)).copy()
+    dv, ho = periods(a)
+    E["time"] = pd.to_datetime(E["T"] * HOUR, unit="ms")
+
+    def xret(a_, b_):
+        return (E[b_] / E[a_] - 1) - (E["btc " + b_] / E["btc " + a_] - 1)
+
+    print(f"   {len(E):,} prints with every minute needed ({time.time() - t0:,.0f} s)")
+    E["jump"] = xret("before", "first")
+    E["next1"] = xret("first", "1m")
+    E["next5"] = xret("first", "5m")
+    E["into"] = xret("in 1h", "before")
+    E["bucket"] = pd.cut(E.prev8 * 1e4, [-np.inf, -20, -10, -5], labels=["<= -20", "-20..-10", "-10..-5"])
+    rows = []
+    for pname, p in (("dev", dv), ("held out", ho)):
+        G = E[(E.time >= p[0]) & (E.time <= p[1] + pd.Timedelta(days=1))]
+        for b, g in G.groupby("bucket", observed=True):
+            rows.append({"period": pname, "previous print bp/8h": b, "prints": len(g),
+                         "funding paid at the print bp": -1e4 * g["rate"].mean(),
+                         "last hour into it bp": 1e4 * g["into"].mean(),
+                         "jump at the print (last trade before -> first after) bp": 1e4 * g["jump"].mean(),
+                         "next 1 min bp": 1e4 * g["next1"].mean(), "next 5 min bp": 1e4 * g["next5"].mean()})
+    print("\n   a) around the print, the coin less BTC: does the price fall by the funding the moment it is paid?")
+    print(pd.DataFrame(rows).to_string(index=False))
+
+    cost = a.clock2_cost / 1e4
+    exits = {"just before (no funding)": ("before", False, 0), "first trade after": ("first", True, 0),
+             "1 minute after": ("1m", True, 0), "5 minutes after": ("5m", True, 0), "1 hour after": ("60m", True, 1)}
+    rows, series = [], {}
+    for X, h, (ename, (col, paid, extra_h)) in itertools.product((5, 10, 20), (1, 2), exits.items()):
+        g = E[E.prev8 <= -X / 1e4]
+        if len(g) < 30:
+            continue
+        ent = "in 1h" if h == 1 else "in 2h"
+        r = ((g[col] / g[ent] - 1) - (g["btc " + col] / g["btc " + ent] - 1)).to_numpy()
+        if paid:
+            r = r - g["rate"].to_numpy()
+        net = r - cost
+        T = g["T"].to_numpy()
+        k = f"funding <= -{X} bp, in {h}h before, out {ename}"
+        s = slot_book(T - h, T + extra_h, net)
+        series[k] = s
+        tm = g["time"]
+        row = {"variant": k}
+        for pname, pp in (("dev", dv), ("held out", ho)):
+            m = ((tm >= pp[0]) & (tm <= pp[1] + pd.Timedelta(days=1))).to_numpy()
+            byT = pd.Series(net[m], index=T[m]).groupby(level=0).mean()
+            row[f"net bp {pname}"] = 1e4 * net[m].mean() if m.any() else np.nan
+            row[f"t {pname}"] = byT.mean() / byT.std() * np.sqrt(len(byT)) if len(byT) > 2 and byT.std() > 0 else np.nan
+        row.update(two(s, a))
+        rows.append(row)
+    print(f"\n   b) the trade with real exits, {a.clock2_cost:g} bp a round trip, BTC as the hedge, 10 slots of 10%")
+    Z = choose_and_read(rows, series, a, "clock3 books")
+    if len(Z):
+        best = Z.iloc[0]["variant"]
+        X = int(best.split("<= -")[1].split(" bp")[0])
+        h = int(best.split("in ")[1].split("h")[0])
+        ename = best.split("out ")[1]
+        col, paid, extra_h = exits[ename]
+        g = E[E.prev8 <= -X / 1e4]
+        ent = "in 1h" if h == 1 else "in 2h"
+        r = ((g[col] / g[ent] - 1) - (g["btc " + col] / g["btc " + ent] - 1)).to_numpy() - (g["rate"].to_numpy() if paid else 0)
+        rows = []
+        for cap in (0.1e6, 0.5e6, 1e6, 5e6):
+            q = 0.1 * cap
+            with np.errstate(all="ignore"):
+                imp = 2 * 0.5 * g["sig1h"].to_numpy() * np.sqrt(q / (g["qv"].to_numpy() / 24))
+            net = r - cost - np.nan_to_num(imp, nan=0.01)
+            s = slot_book(g["T"].to_numpy() - h, g["T"].to_numpy() + extra_h, net)
+            st = two(s, a)
+            hm = (g["time"] >= ho[0]).to_numpy()
+            rows.append({"capital $M": cap / 1e6, "a slot $k": q / 1e3,
+                         "impact bp a round trip (median)": 1e4 * np.nanmedian(imp[hm]),
+                         "net bp held out": 1e4 * net[hm].mean(), "%/yr held out": st["%/yr held out"],
+                         "sharpe held out": st["sharpe held out"], "maxDD% held out": st["maxDD% held out"]})
+        print(f"\n   c) the dev pick ({best}) at size: square-root impact, Y 0.5, the coin's hourly volatility and "
+              f"hourly volume (its day's volume / 24), on top of the {a.clock2_cost:g} bp")
+        print(pd.DataFrame(rows).to_string(index=False))
+        next_to_books(series[best], a, ctx, "the dev pick")
+    print(f"   ({time.time() - t0:,.0f} s)")
+    return 0
+
+
 # ── all, selftest, main ─────────────────────────────────────────────────────────────────────────────────────────
 def cmd_all(a) -> int:
     out = 0
@@ -961,7 +1171,7 @@ def main() -> int:
     warnings.filterwarnings("ignore", category=RuntimeWarning)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    cmds = {"clock": cmd_clock, "clock2": cmd_clock2, "flush2": cmd_flush2, "flush": cmd_flush, "diffusion": cmd_diffusion, "rmt": cmd_rmt, "csd": cmd_csd,
+    cmds = {"clock": cmd_clock, "clock2": cmd_clock2, "clock3": cmd_clock3, "flush2": cmd_flush2, "flush": cmd_flush, "diffusion": cmd_diffusion, "rmt": cmd_rmt, "csd": cmd_csd,
             "kelly": cmd_kelly, "all": cmd_all, "selftest": cmd_selftest}
     for name in cmds:
         p = sub.add_parser(name)
@@ -978,7 +1188,9 @@ def main() -> int:
         p.add_argument("--carry-file", default="")
         p.add_argument("--carry-col", default="")
         p.add_argument("--clock-cost", type=float, default=10.0, help="clock: bp a round trip per print")
-        p.add_argument("--clock2-cost", type=float, default=12.0, help="clock2: bp a round trip, coin and hedge")
+        p.add_argument("--clock2-cost", type=float, default=12.0, help="clock2/3: bp a round trip, coin and hedge")
+        p.add_argument("--minute-root", default="~/hma_data/clock1m", help="clock3: where the 1-minute klines go")
+        p.add_argument("--jobs", type=int, default=16, help="clock3: downloads at once")
         p.add_argument("--series", default="~/hma_data/port/wide_2024/wide_series.csv", help="kelly: portlab's series")
     a = ap.parse_args()
     return cmds[a.cmd](a)
