@@ -105,10 +105,10 @@ def run_weights(W: np.ndarray, P, start: int, cost_bp_side: float) -> pd.Series:
 def choose_and_read(rows: list[dict], series: dict, a, n_label: str) -> pd.DataFrame:
     """The variants' table sorted by dev Sharpe, the share positive held out, and the dev pick deflated by the
     number tried."""
+    if not rows:
+        print("   nothing to read (no events)")
+        return pd.DataFrame()
     Z = pd.DataFrame(rows).sort_values("sharpe dev", ascending=False)
-    if Z.empty:
-        print("   nothing to read")
-        return Z
     dv, _ = periods(a)
     best = Z.iloc[0]
     sr_d = np.array([cl.stats(per(series[k], dv)).get("sharpe", np.nan) for k in Z["variant"]]) / np.sqrt(365)
@@ -739,6 +739,116 @@ def cmd_kelly(a) -> int:
     return 0
 
 
+# ── 1b. clock2 and 2b. flush2: the two leads, tested on their own ─────────────────────────────────────────────
+def slot_book(entry_t: np.ndarray, exit_t: np.ndarray, pnl: np.ndarray, slots: int = 10) -> pd.Series:
+    """Events in time order, each on 1/slots of the capital while it lasts; an event that finds every slot taken is
+    skipped. Daily sums of P&L (booked on the exit day)."""
+    o = np.argsort(entry_t, kind="stable")
+    busy: list[int] = []
+    out = {}
+    for k in o:
+        busy = [x for x in busy if x > entry_t[k]]
+        if len(busy) >= slots:
+            continue
+        busy.append(exit_t[k])
+        d = exit_t[k] // 24
+        out[d] = out.get(d, 0.0) + pnl[k] / slots
+    s = pd.Series(out).sort_index()
+    s.index = pd.to_datetime(s.index * DAY, unit="ms")
+    return s.asfreq("D", fill_value=0.0) if len(s) else s
+
+
+def cmd_clock2(a) -> int:
+    cl._fmt()
+    t0 = time.time()
+    ctx = ctx_panel(a)
+    P, root = ctx["P"], ctx["root"]
+    day0 = (pd.Timestamp(P.dates[0]) - pd.Timestamp("1970-01-01")).days
+    h0, h1 = day0 * 24, (day0 + len(P.dates) + 1) * 24
+    inu = ctx["inu100"]
+    use = [j for j in range(len(P.syms)) if inu[ctx["start"]:, j].any()]
+    syms = [P.syms[j] for j in use]
+    H, _ = hourly_opens(root, syms, h0, h1, Path(a.cache).expanduser())
+    E = clock_frame(H, funding_events(root, syms, h0, h1), h0, inu[:, use], day0)
+    dv, ho = periods(a)
+    d = (E["T"].to_numpy() // 24) - day0
+    E["qv"] = P.qvol[d, np.array(use)[E["j"].to_numpy()]]
+    cost = a.clock2_cost / 1e4
+    print(f"\n1b. CLOCK2  the lead from the clock table: coins whose funding is deeply negative (shorts pay) rise into the "
+          f"settlement. Here the selection is the PREVIOUS print (known for sure): long the coin from h hours before the "
+          f"print, hedged with the other coins printing that hour (its move less theirs), out at the print (before it, "
+          f"no funding), or through it (collect the funding), or one hour after; {a.clock2_cost:g} bp a round trip with "
+          f"the hedge. Book: 10 slots of 10% of the capital, an event finding them all taken is skipped.")
+    rows, series = [], {}
+    for X, h, ex in itertools.product((5, 10, 20), (1, 2, 4), ("out before the print", "through the print",
+                                                                 "one hour after")):
+        g = E[E.prev8 <= -X / 1e4]
+        if len(g) < 30:
+            continue
+        r = np.expm1(g[f"before {h}h x"].to_numpy())
+        if ex != "out before the print":
+            r = r - g["rate"].to_numpy()                   # a long receives -rate when funding is negative
+        if ex == "one hour after":
+            r = r + np.expm1(g["after 1h x"].to_numpy())
+        net = r - cost
+        T = g["T"].to_numpy()
+        entry = T - h
+        exit_ = T + (1 if ex == "one hour after" else 0)
+        k = f"funding <= -{X} bp, from {h}h before, {ex}"
+        s = slot_book(entry, exit_, net)
+        series[k] = s
+        tm = pd.to_datetime(T * HOUR, unit="ms")
+        row = {"variant": k}
+        for pname, pp in (("dev", dv), ("held out", ho)):
+            m = (tm >= pp[0]) & (tm <= pp[1] + pd.Timedelta(days=1))
+            byT = pd.Series(net[m], index=T[m]).groupby(level=0).mean()
+            row[f"events {pname}"] = int(m.sum())
+            row[f"net bp/event {pname}"] = 1e4 * net[m].mean() if m.any() else np.nan
+            row[f"t {pname}"] = byT.mean() / byT.std() * np.sqrt(len(byT)) if len(byT) > 2 and byT.std() > 0 else np.nan
+        row["median coin volume $M/day"] = np.nanmedian(g["qv"]) / 1e6
+        row.update(two(s, a))
+        rows.append(row)
+    Z = choose_and_read(rows, series, a, "clock2 books")
+    if len(Z):
+        next_to_books(series[Z.iloc[0]["variant"]], a, ctx, "the dev pick")
+    print(f"   ({time.time() - t0:,.0f} s)")
+    return 0
+
+
+def cmd_flush2(a) -> int:
+    cl._fmt()
+    t0 = time.time()
+    ctx = ctx_panel(a)
+    P, inu, start = ctx["P"], ctx["inu50"], ctx["start"]
+    doi, r = flush_events(ctx)
+    ok = inu & np.isfinite(doi) & np.isfinite(r)
+    with np.errstate(all="ignore"):
+        pr = np.where(np.isfinite(P.pr), P.pr, np.nan)
+        xs = np.nanmean(np.where(inu, pr, np.nan), axis=1, keepdims=True)
+
+    class PH:
+        pass
+    Ph = PH()
+    Ph.pr, Ph.fund, Ph.dates = pr - xs, P.fund, P.dates
+    print(f"\n2b. FLUSH2  the lead from the flush table: after a short squeeze that flushes open interest (the price up "
+          f"at least rho, open interest in contracts down at least theta, in a day) the coin kept beating the others. "
+          f"Follow it: long for H days from 01:00 next day, each event 1 / max(active events, 10) of the capital, "
+          f"4.5 bp a side; 'hedged' = the coin's return less the 50 coins' average (the hedge leg's cost not counted).")
+    rows, series = [], {}
+    for th, rho, H, hedged in itertools.product((0.05, 0.10, 0.15), (0.05, 0.10, 0.15), (3, 7, 14), (False, True)):
+        E = np.where(ok & (doi <= -th) & (r >= rho), 1.0, 0.0)
+        W = event_weights(E, H, kmin=10)
+        s = run_weights(W, Ph if hedged else P, start, 4.5)
+        k = f"oi -{th:.0%}, up {rho:.0%}, {H}d{', hedged' if hedged else ''}"
+        series[k] = s
+        rows.append({"variant": k, "events": int(E[start:].sum()), **two(s, a)})
+    Z = choose_and_read(rows, series, a, "flush2 books")
+    if len(Z):
+        next_to_books(series[Z.iloc[0]["variant"]], a, ctx, "the dev pick")
+    print(f"   ({time.time() - t0:,.0f} s)")
+    return 0
+
+
 # ── all, selftest, main ─────────────────────────────────────────────────────────────────────────────────────────
 def cmd_all(a) -> int:
     out = 0
@@ -838,6 +948,9 @@ def cmd_selftest(a) -> int:
     share = (lw.min(axis=1) <= np.log(0.5)).mean()
     oks.append((f"... and by simulation: {100 * share:.1f}% of 40-year paths at half Kelly ever lose half (theory 12.5%)",
                 abs(share - 0.125) < 0.035))
+    sb = slot_book(np.array([0, 1, 2, 30]), np.array([10, 11, 12, 40]), np.array([0.1, 0.2, 0.3, 0.4]), slots=2)
+    oks.append((f"slots: with 2 slots the third overlapping event is skipped (day 0 books {sb.iloc[0]:.3f}, expect 0.15; "
+                f"day 1 {sb.iloc[1]:.3f}, expect 0.2)", abs(sb.iloc[0] - 0.15) < 1e-12 and abs(sb.iloc[1] - 0.2) < 1e-12))
     for s_, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s_}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -848,7 +961,7 @@ def main() -> int:
     warnings.filterwarnings("ignore", category=RuntimeWarning)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    cmds = {"clock": cmd_clock, "flush": cmd_flush, "diffusion": cmd_diffusion, "rmt": cmd_rmt, "csd": cmd_csd,
+    cmds = {"clock": cmd_clock, "clock2": cmd_clock2, "flush2": cmd_flush2, "flush": cmd_flush, "diffusion": cmd_diffusion, "rmt": cmd_rmt, "csd": cmd_csd,
             "kelly": cmd_kelly, "all": cmd_all, "selftest": cmd_selftest}
     for name in cmds:
         p = sub.add_parser(name)
@@ -865,6 +978,7 @@ def main() -> int:
         p.add_argument("--carry-file", default="")
         p.add_argument("--carry-col", default="")
         p.add_argument("--clock-cost", type=float, default=10.0, help="clock: bp a round trip per print")
+        p.add_argument("--clock2-cost", type=float, default=12.0, help="clock2: bp a round trip, coin and hedge")
         p.add_argument("--series", default="~/hma_data/port/wide_2024/wide_series.csv", help="kelly: portlab's series")
     a = ap.parse_args()
     return cmds[a.cmd](a)

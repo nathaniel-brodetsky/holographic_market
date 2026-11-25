@@ -6,16 +6,19 @@ Auto-Ratchet sizing, from 1-minute klines.
 The rule as written: measure each pair's mean (it sits a little off 1.0000); park limit orders above and below it;
 ride a position from one extreme to the other, then exit and reverse; never exit at the mean; 5-10x on margin. Here:
   mean       the average close of the last --mean-days days (past only; no trading before it exists)
-  ladder     sells at mean + e, e+1, ..., e+D-1 ticks; buys at mean - e, ... (e = --entry, D = --depth); a level once
-             filled stays filled until the position is reversed
-  reverse    a short is bought back in full at mean - e ticks (the first buy level) and the buy ladder starts filling;
-             a long is sold in full at mean + e
+  ladder     sells at mean + e, e+1, ..., e+D-1 steps; buys at mean - e, ... (e = --entries, D = --depths; a step is
+             --step-bp, James's 0.0001, or the pair's tick if coarser); a level once filled stays filled until the
+             position is reversed
+  reverse    a short is bought back in full at mean - e steps (the first buy level) and the buy ladder starts
+             filling; a long is sold in full at mean + e
+  size       each new ladder (from flat) is sized at the leverage x the equity at that moment
   sizing     ratchet (James's recursion, skew 0.5 tick: 1, 1, 4, 12, 36 ... each level 3x the sum before it) or flat;
              the whole ladder on one side = the leverage x the capital
   sides      both (his rule) or only his initial direction (buy-only for LONG, sell-only for SHORT: a one-sided book
              that never ends up holding the riskier coin)
   fills      optimistic: a limit fills when the minute's high (low) touches it; pessimistic: only when the price trades
-             one tick through it (the queue ahead of us is unknown: Binance publishes no spot order book history)
+             one tick through it, and one side a minute (the queue ahead of us and the order of a minute's high and
+             low are unknown: Binance publishes no spot order book history)
   costs      maker fee on every fill (--fees bp, default 0 and 1) and margin interest on what is borrowed
              (--rates %/yr, default 0, 5, 10): the whole short in the coin sold; a long's notional beyond the capital
   margin     a position is liquidated (closed at the minute's close with a 5 bp taker cost; the book stops) once
@@ -210,30 +213,36 @@ def ladder_weights(depth: int, sizing: str, skew: float = 0.5) -> np.ndarray:
     return w / w.sum()
 
 
-def simulate(o, h, l, c, mean, tick, entry: int, depth: int, w: np.ndarray, sides: str, pessimistic: bool) -> dict:
+def simulate(o, h, l, c, mean, tick, entry: int, depth: int, w: np.ndarray, sides: str, pessimistic: bool,
+             step: float | None = None) -> dict:
     """The book on a notional of 1 for a full ladder on one side (positions in units of the base coin, cash in the
-    quote). Returns per-minute position q and cash, the cumulative notional filled, and the number of reversals."""
+    quote). Levels are `step` apart in price (James's sheet: 0.0001 = 1 bp), placed at the pair's tick nearest.
+    Pessimistic: a level fills only when the price trades a tick through it, and only one side per minute (the
+    order of the minute's high and low is unknown). Returns per-minute q, cash and cumulative notional filled, the
+    reversals, and the cycle boundaries (minute, cash, filled) at which the book was flat and started a new ladder."""
+    step = tick if step is None else step
     n = len(c)
+    thr = tick if pessimistic else 0.0
     with np.errstate(invalid="ignore"):
-        up = np.floor((h - mean) / tick + 1e-6)
-        dn = np.ceil((l - mean) / tick - 1e-6)
-    if pessimistic:
-        up, dn = up - 1, dn + 1
+        up = np.floor((h - thr - mean) / step + 1e-6)
+        dn = np.ceil((l + thr - mean) / step - 1e-6)
     act = np.flatnonzero(np.isfinite(mean) & ((up >= entry) | (dn <= -entry)))
     can_short = sides in ("both", "SHORT", "EITHER")
     can_long = sides in ("both", "LONG", "EITHER")
     q = cash = filled = 0.0
     ns = nl = 0
     rev = 0
-    ev_i, ev_q, ev_cash, ev_f = [], [], [], []
+    ev_i, ev_q, ev_cash, ev_f, bounds = [], [], [], [], []
 
     def px(i, k):
-        return round((mean[i] + k * tick) / tick) * tick
+        return round((mean[i] + k * step) / tick) * tick
 
     for i in act:
         order = ("dn", "up") if c[i] >= o[i] else ("up", "dn")
         changed = False
         for side in order:
+            if pessimistic and changed:
+                break                                      # one side a minute when we cannot see the order
             if side == "up" and up[i] >= entry:
                 if q > 0:                                  # the other extreme: sell the long in full
                     p = px(i, entry)
@@ -243,6 +252,8 @@ def simulate(o, h, l, c, mean, tick, entry: int, depth: int, w: np.ndarray, side
                     rev += 1
                 if can_short:
                     top = min(int(up[i]) - entry + 1, depth)
+                    if ns < top and q == 0.0:
+                        bounds.append((i, cash, filled))
                     while ns < top:
                         p = px(i, entry + ns)
                         q -= w[ns] / p
@@ -259,6 +270,8 @@ def simulate(o, h, l, c, mean, tick, entry: int, depth: int, w: np.ndarray, side
                     rev += 1
                 if can_long:
                     top = min(int(-dn[i]) - entry + 1, depth)
+                    if nl < top and q == 0.0:
+                        bounds.append((i, cash, filled))
                     while nl < top:
                         p = px(i, -(entry + nl))
                         q += w[nl] / p
@@ -278,24 +291,45 @@ def simulate(o, h, l, c, mean, tick, entry: int, depth: int, w: np.ndarray, side
         Q[has] = np.array(ev_q)[ix[has]]
         CA[has] = np.array(ev_cash)[ix[has]]
         F[has] = np.array(ev_f)[ix[has]]
-    return {"q": Q, "cash": CA, "filled": F, "reversals": rev}
+    return {"q": Q, "cash": CA, "filled": F, "reversals": rev, "bounds": bounds}
 
 
 def equity(sim: dict, c: np.ndarray, lev: float, fee_bp: float, rate: float, maint: float) -> tuple[np.ndarray, int]:
-    """Capital 1, the ladder at lev x capital: equity each minute after fees and margin interest; liquidated (and
-    stopped) at the first minute equity < maint x notional. Returns (equity, index of the liquidation or -1)."""
-    q, cash = sim["q"], sim["cash"]
+    """Capital 1. Each new ladder (a cycle: from flat to the next time the book is flat) is sized at lev x the equity
+    at its start, so gains are not hidden margin and losses shrink the next ladder; equity each minute after maker
+    fees and margin interest (on the whole short, on a long's notional beyond the equity). Liquidated -- closed with
+    a 5 bp taker cost, then nothing -- at the first minute equity < maint x the open notional.
+    Returns (equity, index of the liquidation or -1)."""
+    q, cash, filled = sim["q"], sim["cash"], sim["filled"]
+    n = len(c)
     expo = np.abs(q) * c
-    pnl = cash + q * c
-    borrowed = np.where(q < 0, expo * lev, np.maximum(expo * lev - 1.0, 0.0))
-    interest = np.cumsum(borrowed * rate / 100 / YEAR_MIN)
-    eq = 1.0 + lev * pnl - lev * sim["filled"] * fee_bp / 1e4 - interest
-    bad = np.flatnonzero((expo > 0) & (eq < maint * lev * expo))
-    if len(bad):
-        k = bad[0]
-        eq = eq.copy()
-        eq[k:] = max(eq[k] - lev * expo[k] * 5 / 1e4, 0.0)   # closed with a 5 bp taker cost, then nothing
-        return eq, int(k)
+    unit_pnl = cash + q * c
+    borrow = np.where(q < 0, lev * expo, np.maximum(lev * expo - 1.0, 0.0)) * rate / 100 / YEAR_MIN
+    eq = np.ones(n)
+    B = sim["bounds"]
+    E = 1.0
+    for k, (i0, cash0, fill0) in enumerate(B):
+        i1 = B[k + 1][0] if k + 1 < len(B) else n
+        seg = slice(i0, i1)
+        m = E
+        path = (E + m * lev * (unit_pnl[seg] - cash0) - m * lev * (filled[seg] - fill0) * fee_bp / 1e4
+                - m * np.cumsum(borrow[seg]))
+        bad = np.flatnonzero((expo[seg] > 0) & (path < maint * m * lev * expo[seg]))
+        if len(bad):
+            j = i0 + bad[0]
+            eq[i0:j] = path[:bad[0]]
+            eq[j:] = max(path[bad[0]] - m * lev * expo[j] * 5 / 1e4, 0.0)
+            return eq, int(j)
+        eq[seg] = path
+        if k + 1 < len(B):                                 # the next ladder starts from the equity at this one's end
+            i_next, cash_next, fill_next = B[k + 1]
+            E = (E + m * lev * (cash_next - cash0) - m * lev * (fill_next - fill0) * fee_bp / 1e4
+                 - m * np.sum(borrow[i0:i_next]))
+            if E <= 0:
+                eq[i_next:] = 0.0
+                return eq, int(i_next)
+    if B:
+        eq[:B[0][0]] = 1.0
     return eq, -1
 
 
@@ -345,7 +379,7 @@ def cmd_run(a) -> int:
     fees = [float(x) for x in a.fees.split(",")]
     rates = [float(x) for x in a.rates.split(",")]
     print(f"STABLELAB  Binance spot stablecoin pairs, 1-minute klines, to {a.to}. Mean over the last {a.mean_days:g} "
-          f"days; ladder from {a.entries} ticks out, {a.depths} levels; ratchet or flat; both sides or only James's "
+          f"days; ladder steps of {a.step_bp:g} bp (or the tick if coarser), first level {a.entries} steps out, {a.depths} levels; each new ladder sized to the equity at its start; ratchet or flat; both sides or only James's "
           f"direction; fills optimistic (touch) or pessimistic (one tick through). Liquidation at equity < "
           f"{a.maint:g} x notional. ({time.strftime('%H:%M:%S')})", flush=True)
     base_rows, port, depeg_rows, by_year, cost_rows = [], {}, [], [], []
@@ -361,17 +395,20 @@ def cmd_run(a) -> int:
         idx = df.index
         o, h, l, c = (df[k].to_numpy() for k in ("o", "h", "l", "c"))
         tick = tick_size(c)
+        step = max(a.step_bp * 1e-4, tick)
         mean = rolling_mean(df["c"], a.mean_days)
-        dev_t = (c - mean) / tick
+        dev_t = (c - mean) / step
         devs = pd.Series(dev_t, index=idx).dropna()
         dev_bp = pd.Series((c / mean - 1) * 1e4, index=idx).dropna()
         hl = ou_half_life_hours(devs)
         lo_i, hi_i = dev_bp.idxmin(), dev_bp.idxmax()
+        dvol = df["qv"].groupby(idx.floor("D")).sum().median()
         print(f"\n== {sym} ({b} against {qte}; James: {james}). {idx[0]:%Y-%m-%d} .. {idx[-1]:%Y-%m-%d}, "
-              f"{len(df):,} minutes, tick {tick:g}, median price {np.median(c):.5f}, median daily quote volume "
-              f"${df['qv'].groupby(idx.floor('D')).sum().median() / 1e6:,.0f}M")
-        print(f"   deviation from the mean, ticks: median |dev| {devs.abs().median():.1f}, 95th {devs.abs().quantile(0.95):.1f}, "
-              f"99th {devs.abs().quantile(0.99):.1f}; share of minutes beyond +-2 ticks {100 * (devs.abs() >= 2).mean():.1f}%, "
+              f"{len(df):,} minutes, tick {tick:g}, ladder step {step:g}, median price {np.median(c):.5f}, median daily "
+              f"quote volume ${dvol / 1e6:,.1f}M: a full ladder at $1M x 5 is {100 * 5e6 / max(dvol, 1):,.0f}% of a "
+              f"day's volume" + ("   << TOO THIN: the fills below are not real" if 5e6 > 0.2 * dvol else ""))
+        print(f"   deviation from the mean, steps: median |dev| {devs.abs().median():.1f}, 95th {devs.abs().quantile(0.95):.1f}, "
+              f"99th {devs.abs().quantile(0.99):.1f}; share of minutes beyond +-2 steps {100 * (devs.abs() >= 2).mean():.1f}%, "
               f"+-4 {100 * (devs.abs() >= 4).mean():.1f}%, +-8 {100 * (devs.abs() >= 8).mean():.2f}%; Ornstein-Uhlenbeck "
               f"half-life {hl:.1f} h; worst below {dev_bp.min():,.0f} bp ({lo_i:%Y-%m-%d %H:%M}), above "
               f"{dev_bp.max():,.0f} bp ({hi_i:%Y-%m-%d %H:%M})")
@@ -382,7 +419,7 @@ def cmd_run(a) -> int:
         for e, D, sizing, sides, pess in itertools.product(entries, depths, ("ratchet", "flat"), sides_set,
                                                            (False, True)):
             w = ladder_weights(D, sizing)
-            sim = simulate(o, h, l, c, mean, tick, e, D, w, sides, pess)
+            sim = simulate(o, h, l, c, mean, tick, e, D, w, sides, pess, step)
             yrs = (idx[-1] - idx[0]).days / 365
             row = {"entry": e, "depth": D, "sizing": sizing, "sides": sides, "fills": "pess" if pess else "opt",
                    "reversals/yr": sim["reversals"] / yrs, "max filled %": 100 * np.max(np.abs(sim["q"]) * c)}
@@ -416,7 +453,7 @@ def cmd_run(a) -> int:
 
     print("\nDEPEGS  the worst minutes against each pair's own mean")
     print(pd.DataFrame(depeg_rows).to_string(index=False))
-    print(f"\nBY YEAR  James's book as written: {a.base_entry} ticks out, {a.base_depth} levels, ratchet, both sides, "
+    print(f"\nBY YEAR  James's book as written: {a.base_entry} steps out, {a.base_depth} levels, ratchet, both sides, "
           f"pessimistic fills, fee {fees[0]:g} bp, interest {rates[min(1, len(rates) - 1)]:g}%: return each calendar "
           f"year, % (a partial first or last year is not annualised)")
     if by_year:
@@ -475,20 +512,43 @@ def cmd_selftest(a) -> int:
                 sim_p["reversals"] == 1 and abs(-sim_p["q"].min() - 0.5 / 1.0004) < 1e-9))
     sim_l = simulate(o, h, l, c, mean, 1e-4, 4, 2, ladder_weights(2, "flat"), "LONG", False)
     oks.append((f"buy-only never shorts (lowest position {sim_l['q'].min():.3f})", sim_l["q"].min() >= 0))
-    # liquidation: a long ladder filled, then the coin falls 20%: 10x is liquidated, 1x is not
-    c2 = np.r_[np.full(10, 1.0), np.full(10, 0.80)]
-    q2 = np.r_[np.zeros(3), np.full(17, 1.0)]
-    simx = {"q": q2, "cash": -q2 * 1.0, "filled": q2.copy(), "reversals": 0}
-    e10, k10 = equity(simx, c2, 10, 0, 0, 0.05)
-    e1, k1 = equity(simx, c2, 1, 0, 0, 0.05)
-    oks.append((f"a 20% fall with the ladder full: 10x liquidated at minute {k10}, 1x not ({k1}); 1x equity "
-                f"{e1[-1]:.2f}", k10 == 10 and k1 == -1 and abs(e1[-1] - 0.8) < 1e-12))
-    # interest: a short of notional 1 at 10%/yr for a year costs 0.1 at 1x
+    # liquidation: the long ladder fills, then the coin falls 20%: 10x is liquidated, 1x is not
+    n2 = 40
+    c2 = np.r_[np.full(10, 1.0), np.full(n2 - 10, 0.80)]
+    o2, h2, l2 = c2.copy(), c2.copy(), c2.copy()
+    o2[10] = 1.0
+    l2[5] = 0.9990
+    sim2 = simulate(o2, h2, l2, c2, np.full(n2, 1.0), 1e-4, 4, 2, ladder_weights(2, "flat"), "both", False)
+    e10, k10 = equity(sim2, c2, 10, 0, 0, 0.05)
+    e1, k1 = equity(sim2, c2, 1, 0, 0, 0.05)
+    oks.append((f"a 20% fall with the ladder full: 10x liquidated at minute {k10}, 1x not ({k1}); 1x equity {e1[-1]:.3f}",
+                k10 == 10 and k1 == -1 and abs(e1[-1] - 0.80) < 0.002 and e10[-1] == 0.0))
+    # interest: a short of the full capital at 10%/yr for a year costs 0.1 at 1x
     n3 = YEAR_MIN
-    sim3 = {"q": np.full(n3, -1.0), "cash": np.full(n3, 1.0), "filled": np.ones(n3), "reversals": 0}
+    sim3 = {"q": np.full(n3, -1.0), "cash": np.full(n3, 1.0), "filled": np.ones(n3), "reversals": 0,
+            "bounds": [(0, 0.0, 0.0)]}
     e3, _ = equity(sim3, np.ones(n3), 1, 0, 10, 0.0)
     oks.append((f"interest: a short of the full capital at 10%/yr costs {1 - e3[-1]:.4f} in a year",
                 abs(1 - e3[-1] - 0.10) < 1e-6))
+    # sizing: two identical +10% cycles compound to +21%, not +20%
+    c4 = np.array([1.0, 1.1, 1.1, 1.0, 1.1])
+    sim4 = {"q": np.array([1.0, 1.0, 0.0, 1.0, 1.0]), "cash": np.array([-1.0, -1.0, 0.1, -0.9, -0.9]),
+            "filled": np.array([1.0, 1.0, 2.1, 3.1, 3.1]), "reversals": 0, "bounds": [(0, 0.0, 0.0), (3, 0.1, 2.1)]}
+    e4, _ = equity(sim4, c4, 1, 0, 0, 0.0)
+    oks.append((f"each ladder sized to the equity at its start: two +10% cycles end at {e4[-1]:.3f} (1.21)",
+                abs(e4[-1] - 1.21) < 1e-9))
+    # steps coarser than the tick: a pair quoted in 0.00001 still gets James's 0.0001 levels
+    n5 = 30
+    c5 = np.full(n5, 1.0)
+    h5 = c5.copy()
+    h5[10] = 1.00035                                  # 3.5 bp: below a 4-step (4 bp) first level
+    sim5 = simulate(c5, h5, c5.copy(), c5, np.full(n5, 1.0), 1e-5, 4, 2, ladder_weights(2, "flat"), "both", False,
+                    1e-4)
+    h5[12] = 1.00041
+    sim6 = simulate(c5, h5, c5.copy(), c5, np.full(n5, 1.0), 1e-5, 4, 2, ladder_weights(2, "flat"), "both", False,
+                    1e-4)
+    oks.append((f"1 bp steps on a 0.00001 tick: 3.5 bp does not reach the first level ({sim5['q'].min():.2f}), 4.1 bp "
+                f"does ({sim6['q'].min():.2f})", sim5["q"].min() == 0 and sim6["q"].min() < -0.4))
     for s_, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s_}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -511,9 +571,11 @@ def main() -> int:
         p.add_argument("--tries", type=int, default=5)
         p.add_argument("--timeout", type=float, default=60.0)
         p.add_argument("--mean-days", type=float, default=7.0)
-        p.add_argument("--entries", default="2,4,6", help="ticks from the mean to the first level")
+        p.add_argument("--entries", default="2,4,6", help="steps from the mean to the first level")
+        p.add_argument("--step-bp", type=float, default=1.0, help="ladder step, bp of price (James: 0.0001 = 1 bp); "
+                                                                   "never finer than the pair's tick")
         p.add_argument("--depths", default="10,5")
-        p.add_argument("--base-entry", type=int, default=4, help="James's sheet: 4 ticks")
+        p.add_argument("--base-entry", type=int, default=4, help="James's sheet: 4 steps (0.0004)")
         p.add_argument("--base-depth", type=int, default=10, help="James's sheet: 10 levels")
         p.add_argument("--levs", default="5,10")
         p.add_argument("--fees", default="0,1", help="maker fee, bp a fill (the first is the main tables')")
