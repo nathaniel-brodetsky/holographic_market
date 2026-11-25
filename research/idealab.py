@@ -36,6 +36,7 @@ import math
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import warnings
 import zipfile
@@ -880,7 +881,7 @@ def fetch_minute_day(sym: str, day: str, root: Path, base: str = VISION_UM) -> s
     dest = root / sym / name
     if dest.exists():
         return "have"
-    url = f"{base}/{sym}/1m/{name}"
+    url = f"{base}/{urllib.parse.quote(sym)}/1m/{urllib.parse.quote(name)}"   # some symbols are not ASCII
     body = _get(url)
     if body is None:
         return "missing"
@@ -954,9 +955,9 @@ def cmd_clock3(a) -> int:
         for k, f in enumerate(cfut.as_completed(futs), 1):
             try:
                 st = f.result()
-            except (RuntimeError, OSError) as e:
+            except Exception as e:                        # one bad file must not stop the run
                 st = "failed"
-                failed.append(f"{futs[f]}: {e}")
+                failed.append(f"{futs[f]}: {type(e).__name__}: {e}")
             status[st] = status.get(st, 0) + 1
             if k % 2000 == 0 or k == len(jobs):
                 print(f"   {k}/{len(jobs)}: {dict(sorted(status.items()))} ({time.time() - t0:,.0f} s)", flush=True)
