@@ -70,6 +70,11 @@ def periods(a):
     return (d0, pd.Timestamp(a.dev_to)), (pd.Timestamp(a.hold_from), pd.Timestamp(a.to))
 
 
+def spearman(x, y) -> float:
+    """Rank correlation without scipy (pandas' method="spearman" needs it)."""
+    return float(pd.Series(x).rank().corr(pd.Series(y).rank()))
+
+
 def per(s: pd.Series, p) -> pd.Series:
     return s[(s.index >= p[0]) & (s.index <= p[1])]
 
@@ -416,7 +421,7 @@ def cmd_diffusion(a) -> int:
             past, fut = VR[t], VR[t + L]
             m = inu[t] & np.isfinite(past) & np.isfinite(fut)
             if m.sum() >= 20:
-                cs.append((idx[t], pd.Series(past[m]).corr(pd.Series(fut[m]), method="spearman"),
+                cs.append((idx[t], spearman(past[m], fut[m]),
                            np.nanmedian(past[m])))
         C = pd.DataFrame(cs, columns=["t", "rho", "med"]).set_index("t")
         for pname, p in (("dev", dv), ("held out", ho)):
@@ -632,7 +637,7 @@ def cmd_csd(a) -> int:
                 qn = pd.qcut(pd.Series(v), 5, labels=False, duplicates="drop")
                 pq = pd.Series(s).groupby(qn).mean()
                 mall = inu & pm & np.isfinite(sc) & np.isfinite(fr7)
-                rc = pd.Series(sc[mall]).corr(pd.Series(np.abs(fr7[mall])), method="spearman")
+                rc = spearman(sc[mall], np.abs(fr7[mall]))
                 rows.append({"W": W, "score": name, "period": pname,
                              "squeeze odds, calmest fifth %": 100 * pq.iloc[0], "hottest fifth %": 100 * pq.iloc[-1],
                              "all %": 100 * s.mean(), "rank corr with next |7d move|": rc})
