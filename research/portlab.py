@@ -506,7 +506,7 @@ def wide_books(a, days: pd.DatetimeIndex, d0: pd.Timestamp) -> dict:
     specs = [(f"crowd top {a.top}", "n", ("crowd", "crowd + smart")),
              (f"crowd top {a.top_wide}", "w", ("crowd", "crowd + smart")),
              (f"crowd {a.top + 1}-{a.top_wide}", "m", ("crowd", "crowd + smart")),
-             ("listing age", "n", ("listing age",))]
+             (f"listing age, trimmed at {a.age_cap:g}x", "n", ("listing age",))]
     sigs = {}
     for tag in sorted({t for _, t, _ in specs}):
         with __import__("warnings").catch_warnings():
@@ -519,29 +519,37 @@ def wide_books(a, days: pd.DatetimeIndex, d0: pd.Timestamp) -> dict:
         if inu[start:].sum() == 0:
             print(f"   {fname}: no coins, left out", flush=True)
             continue
+        n_coins = int(np.median(inu[start:].sum(axis=1)))
+        n_read = int(np.median((inu & np.isfinite(sigs[tag]["crowd"]))[start:].sum(axis=1)))
+        if not fname.startswith("listing age") and n_read < a.min_coverage * n_coins:
+            print(f"   {fname}: LEFT OUT -- only {n_read} of its {n_coins} coins have a long/short reading on a median "
+                  f"day. The metrics data covers too few of these coins, and which ones it covers may depend on "
+                  f"later volume (a look into the future); download the metrics for every coin in the universe first",
+                  flush=True)
+            continue
+        kw = {"cap": a.age_cap} if fname.startswith("listing age") else {}
         rets, gros, As, notes = {}, {}, {}, []
         for sn in sl:
             x = sigs[tag][sn]
-            b = cl.book_bh(P, x, start, inu, hold=7, q=0.2, cost_bp=9.0)["net"]
+            b = cl.book_bh(P, x, start, inu, hold=7, q=0.2, cost_bp=9.0, **kw)["net"]
             sr = cl.stats(pd.Series(b.to_numpy()[dev_m], index=idx[dev_m])).get("sharpe", 0.0)
             if sr < 0:
                 x = -x
                 notes.append(f"{sn} turned round")
             for q, h in itertools.product((0.1, 0.2), (7, 14)):
-                R = cl.book_bh(P, x, start, inu, hold=h, q=q, cost_bp=9.0)
+                R = cl.book_bh(P, x, start, inu, hold=h, q=q, cost_bp=9.0, **kw)
                 k = f"{sn}|{q:g}|{h}d"
                 rets[k] = pd.Series(R["net"].to_numpy(), index=idx).reindex(days)
                 gros[k] = pd.Series(np.abs(R["expo"]).sum(axis=1)[start:], index=idx).reindex(days)
                 held = cl.holdings(x, inu, start, h, q)[0]
                 As[k] = pd.Series(impact_load(held, sig_p, vol_p)[start:], index=idx).reindex(days)
-        n_coins = int(np.median(inu[start:].sum(axis=1)))
-        n_read = int(np.median((inu & np.isfinite(sigs[tag][sl[0]]))[start:].sum(axis=1)))
         if all(np.nanstd(v.to_numpy()) == 0 for v in rets.values()):
             print(f"   {fname}: never traded (no spread in the signal), left out", flush=True)
             continue
         fams[fname] = {"ret": pd.DataFrame(rets), "gross": pd.DataFrame(gros), "A": pd.DataFrame(As),
                        "note": f"{n_coins} coins in the universe, {n_read} with a reading on a median day; "
                                f"{', '.join(sl)}; 10 or 20% a side; held 7 or 14 days"
+                               + (f"; a position that drifts past {a.age_cap:g}x its size is trimmed back" if kw else "")
                                + (f"; {', '.join(notes)} (dev)" if notes else "")}
         print(f"   {fname}: {n_coins} coins ({time.time() - t0:,.0f} s)", flush=True)
     return fams
@@ -654,6 +662,8 @@ def cmd_wide(a) -> int:
     ba = base[base["mode"] == "all"].sort_values("sharpe dev", ascending=False)
     print(ba.head(12)[show].to_string(index=False))
     old = base[(base["mode"] == "all") & (base.books == f"trend majors + crowd top {a.top}")]
+    print(base[base["mode"] == "all"].sort_values("sharpe held out", ascending=False)[show].to_string(index=False)
+          if len(subsets) <= 15 else "")
     if len(old):
         print(f"\n   for reference, the two books of the last run (trend majors + crowd top {a.top}): held out Sharpe "
               f"{old['sharpe held out'].iloc[0]:.2f}")
@@ -824,6 +834,10 @@ def main() -> int:
         p.add_argument("--top", type=int, default=50, help="wide: the crowd book's universe (most traded coins)")
         p.add_argument("--top-wide", type=int, default=150, help="wide: the wider universe")
         p.add_argument("--kmax", type=float, default=8.0, help="wide: largest scale of the risk mix")
+        p.add_argument("--min-coverage", type=float, default=0.9, help="wide: a crowd family is left out when fewer "
+                                                                        "than this share of its coins have a reading")
+        p.add_argument("--age-cap", type=float, default=2.0, help="wide: the listing-age book trims a position that "
+                                                                  "drifts past this multiple of its size")
         p.add_argument("--out", default="~/hma_data/port")
     a = ap.parse_args()
     return {"run": cmd_run, "wide": cmd_wide, "selftest": cmd_selftest}[a.cmd](a)
