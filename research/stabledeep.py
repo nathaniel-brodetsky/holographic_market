@@ -9,9 +9,10 @@ them: if what worked in 2021-2023 is not what worked later, the choice carried n
   spot ladders  the side set by a rule instead of a matrix: never hold the coin trading at a discount (its 30-day mean
                 below 1 by more than a band; the other coin when above; both sides inside the band). Ladders scaled to
                 each pair's usual spread (first level and steps in multiples of the hourly spread of its deviations
-                over the past 7 days) next to James's fixed 4 bp / 1 bp. Then, on the choice: equal sizes, an
-                hour-of-week correction to the mean (USDC mints and redeems on US banking days), a 100 bp stop on the
-                close, 3x / 5x / 10x.
+                over the past 7 days) next to James's fixed 4 bp / 1 bp; no stop, or a stop 50 / 100 bp out on the
+                minute's close. Two choices on 2021-2023: with UST, and without it (an algorithmic coin, unlike
+                everything in James's list). Then, on each: equal sizes, an hour-of-week correction to the mean (USDC
+                mints and redeems on US banking days), 3x / 5x / 10x.
   deep buyer    unlevered limit orders far from the peg (0.5%, 1%, 2%, 4%, 8%), each filled only when a minute closes
                 through it; out when a minute closes within 10 bp of the peg, after 60 days, or at a hard stop. Both
                 ways: buying the coin cheap, or selling it rich (buying the quote coin cheap). UST is the case that
@@ -65,6 +66,14 @@ SHAPES = [("James 4 bp / 1 bp", "fixed", 4.0, 1.0),
           ("spread x2, steps x1", "vol", 2.0, 1.0)]
 SIDES = [("discount rule, 1 bp band", 1.0), ("discount rule, 3 bp band", 3.0), ("both sides", None)]
 GRID_LEVS = (3.0, 5.0)
+GRID_STOPS = (None, 50.0, 100.0)
+
+
+def grid_name(shp, sd, st) -> str:
+    return f"{shp[0]} | {sd[0]} | {'no stop' if st is None else f'stop {st:g} bp'}"
+
+
+GRID = {grid_name(shp, sd, st): (shp, sd, st) for shp in SHAPES for sd in SIDES for st in GRID_STOPS}
 DEEP_LEVELS = (50, 100, 200, 400, 800)
 YEAR_MIN = sl.YEAR_MIN
 
@@ -555,7 +564,7 @@ def run_period(a, pairs: list[str], start: pd.Timestamp, end: pd.Timestamp, labe
               f"discount rule (1 bp): long only {100 * on_days.mean():.0f}% of the time, short only "
               f"{100 * sh_days.mean():.0f}%", flush=True)
         rows = []
-        books = list(extra) if extra else [(shp, sd, None) for shp in SHAPES for sd in SIDES]
+        books = list(extra) if extra else [(shp, sd, {"name": nm, "stop": st}) for nm, (shp, sd, st) in GRID.items()]
         for shp, sd, opt in books:
             opt = opt or {}
             offs, unit = ladder_for(shp, tick, uvol)
@@ -575,7 +584,7 @@ def run_period(a, pairs: list[str], start: pd.Timestamp, end: pd.Timestamp, labe
                 eq, liq = sl.equity(sim, c, L, a.fee, a.rate, a.maint)
                 liq_t = idx[liq] if liq >= 0 and live[liq] else None
                 if not thin:
-                    store.setdefault((name, L), []).append(day_marks(eq[live], idx[live], liq_t))
+                    store.setdefault((name, L), []).append((sym, day_marks(eq[live], idx[live], liq_t)))
                     if exact is not None and opt.get("exact"):
                         exact.add((name, L), idx[live], eq[live], liq_t)
                 st = sl.stats_eq(sl.daily(eq[live], idx[live]))
@@ -604,88 +613,106 @@ def cmd_run(a) -> int:
           flush=True)
 
     # 1. the grid on both periods
-    print("\n1. SPOT LADDERS: every shape x side on both periods (pairs too thin for $1M at 5x are left out of the "
-          "portfolios)")
+    print("\n1. SPOT LADDERS: every shape x side rule x stop on both periods (pairs too thin for $1M at 5x are left out "
+          "of the portfolios)")
     dev_store, test_store = {}, {}
     run_period(a, dev_pairs, dev0, dev1, "dev ", dev_store)
     run_period(a, test_pairs, te0, te1, "test", test_store)
+
+    def ms(lst, ust=True):
+        return [m for sym_, m in lst if ust or not sym_.startswith("UST")]
     rows = []
-    for (name, L), _ in sorted(dev_store.items(), key=lambda kv: (kv[0][0], kv[0][1])):
-        d = port_lite(dev_store.get((name, L), []))
-        t = port_lite(test_store.get((name, L), []))
-        rows.append({"book": name, "lev": f"{L:g}x", "dev %/yr": d.get("%/yr"), "dev DD%": d.get("DD% bound"),
-                     "dev sharpe": d.get("sharpe"), "dev calmar": d.get("calmar"), "test %/yr": t.get("%/yr"),
-                     "test DD%": t.get("DD% bound"), "test sharpe": t.get("sharpe"), "test calmar": t.get("calmar")})
+    for (name, L) in sorted(dev_store):
+        d = port_lite(ms(dev_store[(name, L)]))
+        x = port_lite(ms(dev_store[(name, L)], ust=False))
+        t = port_lite(ms(test_store.get((name, L), [])))
+        shp_, sd_, st_ = GRID[name]
+        rows.append({"book": name, "lev": f"{L:g}x", "side": sd_[0], "stop": "none" if st_ is None else f"{st_:g} bp",
+                     "dev %/yr": d.get("%/yr"), "dev DD%": d.get("DD% bound"), "dev calmar": d.get("calmar"),
+                     "dev ex-UST %/yr": x.get("%/yr"), "ex-UST DD%": x.get("DD% bound"),
+                     "ex-UST calmar": x.get("calmar"), "test %/yr": t.get("%/yr"), "test DD%": t.get("DD% bound"),
+                     "test sharpe": t.get("sharpe"), "test calmar": t.get("calmar")})
     G = pd.DataFrame(rows)
     if G.empty:
         print("   no portfolio (no liquid pairs)")
-        return 0
-    G = G.sort_values("dev calmar", ascending=False)
-    print("\n   portfolios, equal capital in the liquid pairs; DD% = bound on the intraday drawdown; calmar = %/yr "
-          "over |DD|; sorted by the 2021-2023 calmar")
-    print(G.to_string(index=False))
-    ok = G.dropna(subset=["dev calmar", "test calmar"])
-    if len(ok) > 3:
-        rc = ok["dev calmar"].rank().corr(ok["test calmar"].rank())
-        print(f"\n   rank correlation of calmar, 2021-2023 against 2024-2026, over {len(ok)} books: {rc:.2f} (near 0: what "
-              f"worked first carried no information about later; near 1: it did)")
-    best = G[G["dev %/yr"] > 0].head(1)
-    if best.empty:
-        print("   nothing earned in 2021-2023; no choice to carry forward")
-        return 0
-    bname, blev = best.iloc[0]["book"], float(best.iloc[0]["lev"][:-1])
-    shp = next(s for s in SHAPES if bname.startswith(s[0]))
-    sd = next(s for s in SIDES if bname.endswith(s[0]))
-    print(f"\n   chosen on 2021-2023: {bname}, {blev:g}x")
+        summary, picks = [], []
+    else:
+        cols = ["book", "lev", "dev %/yr", "dev DD%", "dev calmar", "dev ex-UST %/yr", "ex-UST DD%", "ex-UST calmar",
+                "test %/yr", "test DD%", "test sharpe", "test calmar"]
+        print(f"\n   {len(G)} books. Portfolios: equal capital in the liquid pairs; DD% = bound on the intraday drawdown; "
+              f"calmar = %/yr over |DD|. ex-UST: 2021-2023 without UST/USDT and UST/BUSD (an algorithmic coin, unlike "
+              f"everything in James's list)")
+        print("\n   the 20 best on 2021-2023 with UST:")
+        print(G.sort_values("dev calmar", ascending=False)[cols].head(20).to_string(index=False))
+        print("\n   the 20 best on 2021-2023 without UST:")
+        print(G.sort_values("ex-UST calmar", ascending=False)[cols].head(20).to_string(index=False))
+        print("\n   by side rule and stop, 5x: the median over the 7 ladder shapes (patterns, not single winners)")
+        g5 = G[G["lev"] == "5x"].groupby(["side", "stop"])[["dev %/yr", "dev DD%", "dev ex-UST %/yr", "ex-UST DD%",
+                                                             "test %/yr", "test DD%", "test sharpe"]].median()
+        print(g5.to_string())
+        for lab, col in (("with UST", "dev calmar"), ("without UST", "ex-UST calmar")):
+            ok = G.dropna(subset=[col, "test calmar"])
+            if len(ok) > 3:
+                rc = ok[col].rank().corr(ok["test calmar"].rank())
+                print(f"   rank correlation of calmar, 2021-2023 {lab} against 2024-2026, over {len(ok)} books: {rc:.2f} "
+                      f"(near 0 or below: what worked first said nothing about later)")
+        picks = []
+        for tag, col, ust in (("A", "dev calmar", True), ("B", "ex-UST calmar", False)):
+            b = G.sort_values(col, ascending=False).head(1)
+            if len(b) and np.isfinite(b.iloc[0][col]):
+                picks.append((tag, b.iloc[0]["book"], float(b.iloc[0]["lev"][:-1]), col, ust))
+                print(f"   choice {tag} (best on 2021-2023 {'with' if ust else 'without'} UST): {b.iloc[0]['book']}, "
+                      f"{b.iloc[0]['lev']}{'' if b.iloc[0]['dev %/yr' if ust else 'dev ex-UST %/yr'] > 0 else '  -- it still lost money then'}")
 
-    # 2. variants of the choice, still chosen on dev
-    var = [(shp, sd, {"name": "chosen", "levs": (3.0, 5.0, 10.0)}),
-           (shp, sd, {"name": "chosen, equal sizes", "flat": True, "levs": (3.0, 5.0, 10.0)}),
-           (shp, sd, {"name": "chosen, hour-of-week mean", "how": True, "levs": (3.0, 5.0, 10.0)}),
-           (shp, sd, {"name": "chosen, stop 100 bp", "stop": 100.0, "levs": (3.0, 5.0, 10.0)})]
-    d2 = {}
-    print("\n2. VARIANTS OF THE CHOICE (equal sizes, hour-of-week mean, a 100 bp stop on the close), 3x / 5x / 10x")
-    run_period(a, dev_pairs, dev0, dev1, "dev ", d2, None, var)
-    rows = []
-    for (name, L), m in sorted(d2.items()):
-        if (name, L) in d2 and name.startswith("chosen"):
-            d = port_lite(m)
-            rows.append({"book": name, "lev": f"{L:g}x", "dev %/yr": d.get("%/yr"), "dev DD%": d.get("DD% bound"),
-                         "dev sharpe": d.get("sharpe"), "dev calmar": d.get("calmar")})
-    V = pd.DataFrame(rows).sort_values("dev calmar", ascending=False)
-    print(V.to_string(index=False))
-    pick = V[V["dev %/yr"] > 0].head(1)
-    vname, vlev = (pick.iloc[0]["book"], float(pick.iloc[0]["lev"][:-1])) if len(pick) else ("chosen", blev)
-    vopt = next(v[2] for v in var if v[2]["name"] == vname)
-    print(f"   final choice on 2021-2023: {bname}; {vname}, {vlev:g}x")
+        # 2. variants of each choice, still chosen on 2021-2023
+        print("\n2. VARIANTS OF EACH CHOICE (equal sizes, hour-of-week mean), 3x / 5x / 10x, chosen on 2021-2023 by the "
+              "same yardstick")
+        finals = []
+        for tag, name, lev, col, ust in picks:
+            shp, sd, st = GRID[name]
+            var = [(shp, sd, {"name": f"{tag}", "stop": st, "levs": (3.0, 5.0, 10.0)}),
+                   (shp, sd, {"name": f"{tag}, equal sizes", "stop": st, "flat": True, "levs": (3.0, 5.0, 10.0)}),
+                   (shp, sd, {"name": f"{tag}, hour-of-week mean", "stop": st, "how": True, "levs": (3.0, 5.0, 10.0)})]
+            d2 = {}
+            run_period(a, dev_pairs, dev0, dev1, "dev ", d2, None, var)
+            vr = []
+            for (vn, L), lst in sorted(d2.items()):
+                d = port_lite(ms(lst, ust))
+                vr.append({"book": vn, "lev": f"{L:g}x", "%/yr": d.get("%/yr"), "DD%": d.get("DD% bound"),
+                           "sharpe": d.get("sharpe"), "calmar": d.get("calmar")})
+            V = pd.DataFrame(vr).sort_values("calmar", ascending=False)
+            print(f"   choice {tag}: {name}; 2021-2023 {'with' if ust else 'without'} UST")
+            print(V.to_string(index=False))
+            vname, vlev = V.iloc[0]["book"], float(V.iloc[0]["lev"][:-1])
+            vopt = next(v[2] for v in var if v[2]["name"] == vname)
+            finals.append((tag, name, vname, vlev, vopt, shp, sd, V.iloc[0].to_dict()))
+            print(f"   final {tag}: {name}; {vname}, {vlev:g}x")
 
-    # 3. the final choice on 2024-2026, minute by minute, against James's book and the FDUSD flip
-    print("\n3. 2024-2026, UNTOUCHED: the final choice against James's book as written and with FDUSD/USDT short, "
-          "portfolios marked minute by minute (equal capital in his six liquid pairs, rebalanced daily)")
-    exact = sv.Port(te0.floor("D"), te1 + pd.Timedelta(days=1))
-    james_shape = SHAPES[0]
-    fin = [(shp, sd, {**vopt, "name": "final choice", "levs": (vlev,), "exact": True}),
-           (james_shape, SIDES[2], {"name": "James as written", "james": True, "levs": (5.0, 10.0), "exact": True}),
-           (james_shape, SIDES[2], {"name": "James, FDUSD/USDT short", "james": True, "flip": {"FDUSDUSDT": "SHORT"},
-                                    "levs": (5.0, 10.0), "exact": True})]
-    t3 = {}
-    run_period(a, test_pairs, te0, te1, "test", t3, exact, fin)
-    rows = []
-    for key in exact.S:
-        rows.append({"book": key[0], "lev": f"{key[1]:g}x", **exact.report(key)})
-    if rows:
-        print(pd.DataFrame(rows).to_string(index=False))
-    summary = []
-    if ("final choice", vlev) in exact.S:
-        dv, tv = port_lite(d2.get((vname, vlev), [])), exact.report(("final choice", vlev))
-        summary.append({"family": f"spot ladder: {bname}; {vname}, {vlev:g}x", "dev %/yr": dv.get("%/yr"),
-                        "dev DD%": dv.get("DD% bound"), "dev sharpe": dv.get("sharpe"), "test %/yr": tv.get("%/yr"),
-                        "test DD%": tv.get("maxDD% minute"), "test sharpe": tv.get("sharpe (daily)")})
-    for key in (("James as written", 5.0), ("James, FDUSD/USDT short", 5.0), ("James, FDUSD/USDT short", 10.0)):
-        if key in exact.S:
-            tv = exact.report(key)
-            summary.append({"family": f"{key[0]}, {key[1]:g}x (no 2021-2023 version)", "test %/yr": tv.get("%/yr"),
-                            "test DD%": tv.get("maxDD% minute"), "test sharpe": tv.get("sharpe (daily)")})
+        # 3. the final choices on 2024-2026, minute by minute, against James's book and the FDUSD flip
+        print("\n3. 2024-2026, UNTOUCHED: the final choices against James's book as written and with FDUSD/USDT short, "
+              "portfolios marked minute by minute (equal capital in his six liquid pairs, rebalanced daily)")
+        exact = sv.Port(te0.floor("D"), te1 + pd.Timedelta(days=1))
+        fin = [(shp, sd, {**vopt, "name": f"final {tag}", "levs": (vlev,), "exact": True})
+               for tag, name, vname, vlev, vopt, shp, sd, _ in finals]
+        fin += [(SHAPES[0], SIDES[2], {"name": "James as written", "james": True, "levs": (5.0, 10.0), "exact": True}),
+                (SHAPES[0], SIDES[2], {"name": "James, FDUSD/USDT short", "james": True,
+                                       "flip": {"FDUSDUSDT": "SHORT"}, "levs": (5.0, 10.0), "exact": True})]
+        run_period(a, test_pairs, te0, te1, "test", {}, exact, fin)
+        rows = [{"book": k[0], "lev": f"{k[1]:g}x", **exact.report(k)} for k in exact.S]
+        if rows:
+            print(pd.DataFrame(rows).to_string(index=False))
+        summary = []
+        for tag, name, vname, vlev, vopt, shp, sd, dv in finals:
+            if (f"final {tag}", vlev) in exact.S:
+                tv = exact.report((f"final {tag}", vlev))
+                summary.append({"family": f"spot ladder {tag}: {name}; {vname}, {vlev:g}x", "dev %/yr": dv.get("%/yr"),
+                                "dev DD%": dv.get("DD%"), "dev sharpe": dv.get("sharpe"), "test %/yr": tv.get("%/yr"),
+                                "test DD%": tv.get("maxDD% minute"), "test sharpe": tv.get("sharpe (daily)")})
+        for key in (("James as written", 5.0), ("James, FDUSD/USDT short", 5.0), ("James, FDUSD/USDT short", 10.0)):
+            if key in exact.S:
+                tv = exact.report(key)
+                summary.append({"family": f"{key[0]}, {key[1]:g}x (no 2021-2023 version)", "test %/yr": tv.get("%/yr"),
+                                "test DD%": tv.get("maxDD% minute"), "test sharpe": tv.get("sharpe (daily)")})
 
     # 4. the deep buyer
     print(f"\n4. DEEP BUYER: unlevered orders {', '.join(f'{x / 100:g}%' for x in DEEP_LEVELS)} from the peg, filled only "
