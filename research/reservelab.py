@@ -75,6 +75,23 @@ def pdf_dates(body: bytes) -> dict:
     return out
 
 
+def http_time(s: str | None) -> str:
+    """A server's Last-Modified as 'YYYY-MM-DD HH:MM'. The standard form ('Mon, 04 Aug 2025 11:20:05 GMT') is turned
+    into UTC. BitGo's file host sends '2025-08-04 11:20:05' instead; that form names no zone and is kept as sent."""
+    if not s:
+        return ""
+    s = s.strip()
+    try:
+        return parsedate_to_datetime(s).astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, IndexError):
+        pass
+    try:
+        t = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return (t.astimezone(dt.timezone.utc) if t.tzinfo else t).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
 def cmd_fetch_usd1(a) -> int:
     root = Path(a.root).expanduser() / "attest" / "usd1"
     root.mkdir(parents=True, exist_ok=True)
@@ -95,11 +112,16 @@ def cmd_fetch_usd1(a) -> int:
         if got:
             url, body, lm = got
             (root / f"USD1_{d:%Y-%m}.pdf").write_bytes(body)
-            pdd = pdf_dates(body)
-            lm_t = parsedate_to_datetime(lm).astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M") if lm else ""
+            try:
+                pdd = pdf_dates(body)
+            except ValueError:
+                pdd = {}
+            lm_t = http_time(lm)
             rows.append({"report month": f"{d:%Y-%m}", "server last-modified (UTC)": lm_t,
+                         "server header as sent": lm or "",
                          "pdf created": pdd.get("created", ""), "pdf modified": pdd.get("modified", ""), "url": url})
-            print(f"  {d:%Y-%m}: last-modified {lm_t or '?'}, pdf created {pdd.get('created', '?')}", flush=True)
+            print(f"  {d:%Y-%m}: last-modified {lm_t or '?'} (sent as {lm!r}), pdf created {pdd.get('created', '?')}",
+                  flush=True)
         else:
             print(f"  {d:%Y-%m}: not found", flush=True)
         d = (d.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
@@ -117,9 +139,19 @@ def usd1_events(root: Path) -> list[tuple[str, str, str]]:
     ev = []
     for _, r in D.iterrows():
         t = r["pdf created"] or r["server last-modified (UTC)"]
-        if t:
+        if t and re.match(r"\d{4}-\d{2}-\d{2}", str(t)):
             ev.append(("USD1", str(t)[:10], "pdf created" if r["pdf created"] else "server time"))
-    return ev
+    days = [e[1] for e in ev]
+    shared = sorted({x for x in days if days.count(x) > 1})
+    if shared:
+        print(f"   USD1: several monthly reports carry the same date ({', '.join(shared)}): probably re-uploaded together, "
+              f"so those dates may not be when the reports first appeared; each date counted once")
+    seen, out = set(), []
+    for e in ev:
+        if e[1] not in seen:
+            seen.add(e[1])
+            out.append(e)
+    return out
 
 
 # ── the pairs, day by day ──────────────────────────────────────────────────────────────────────────────────────
@@ -237,6 +269,9 @@ def cmd_selftest(a) -> int:
     body = b"%PDF-1.7 ... /CreationDate (D:20260814153000+00'00') /ModDate (D:20260815090000Z) ..."
     p = pdf_dates(body)
     oks.append((f"pdf dates read: {p}", p.get("created") == "2026-08-14 15:30:00" and p.get("modified") == "2026-08-15 09:00:00"))
+    h = (http_time("Mon, 04 Aug 2025 11:20:05 GMT"), http_time("2025-08-04 11:20:05"), http_time("garbage"), http_time(None))
+    oks.append((f"server times read in both forms (BitGo sends the second): {h}",
+                h == ("2025-08-04 11:20", "2025-08-04 11:20", "", "")))
     idx = pd.date_range("2024-01-01", periods=120 * 1440, freq="min")
     rng = np.random.default_rng(0)
     c = 1 + rng.normal(0, 1e-5, len(idx))
