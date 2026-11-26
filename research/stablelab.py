@@ -25,6 +25,12 @@ ride a position from one extreme to the other, then exit and reverse; never exit
              equity falls below --maint x its notional (0.05: at 10x, a 5% move against a full ladder; roughly a
              margin level of 1.05 -- check the account's actual liquidation level)
   drawdowns  minute by minute: a depeg that comes back within the day still counts
+  start      --start: trading begins that day (James, Nov 2026: test from Jan 2024 on, after the issuers sorted out
+             their reserves and regulators); the mean uses the days before it
+  base book  --base-sides james (default): only James's initial direction, never reversed -- flat, then the ladder
+             starts again from the beginning; EITHER pairs trade both sides
+  perps      --market perp / both: the same pairs as Binance USD-M perpetuals where they exist (1-minute klines and
+             funding from Binance Vision); no borrowing, funding paid or received at each print, maker fee --perp-fees
 Report: each pair's behaviour around its mean (spread of deviations, Ornstein-Uhlenbeck half-life, the worst
 depeg), the books at 5x and 10x by year, cost sensitivity, the equal-weight portfolio of all pairs.
 
@@ -55,6 +61,7 @@ import numpy as np
 import pandas as pd
 
 BASE = "https://data.binance.vision/data/spot"
+FUT = "https://data.binance.vision/data/futures/um"
 # (symbol, base, quote, James's initial entry)
 PAIRS = [("USDCUSDT", "USDC", "USDT", "LONG"), ("FDUSDUSDT", "FDUSD", "USDT", "LONG"),
          ("FDUSDUSDC", "FDUSD", "USDC", "SHORT"), ("RLUSDUSDT", "RLUSD", "USDT", "LONG"),
@@ -105,8 +112,48 @@ def fetch_one(sym: str, kind: str, stamp: str, root: Path, timeout: float, tries
     return "ok"
 
 
+def fetch_fund(sym: str, stamp: str, root: Path, timeout: float, tries: int, base: str = FUT) -> str:
+    name = f"{sym}-fundingRate-{stamp}.zip"
+    dest = root / sym / name
+    if dest.exists():
+        return "have"
+    body = _get(f"{base}/monthly/fundingRate/{sym}/{name}", timeout, tries)
+    if body is None:
+        return "missing"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(body)
+    return "ok"
+
+
+def load_funding(root: Path, sym: str) -> tuple[np.ndarray, np.ndarray]:
+    """Funding prints (ms, rate) from Binance Vision's monthly fundingRate files (calc_time, interval, rate)."""
+    T, R = [], []
+    for f in sorted((root / sym).glob(f"{sym}-fundingRate-*.zip")):
+        try:
+            with zipfile.ZipFile(f) as z:
+                text = z.read(next(x for x in z.namelist() if x.endswith(".csv"))).decode()
+        except (zipfile.BadZipFile, StopIteration, OSError):
+            continue
+        for r in csv.reader(io.StringIO(text)):
+            if r and r[0].isdigit():
+                t = int(r[0])
+                T.append(t // 1000 if t > 10**14 else t)
+                R.append(float(r[-1]))
+    o = np.argsort(T)
+    return np.array(T, dtype=np.int64)[o], np.array(R)[o]
+
+
 def cmd_fetch(a) -> int:
-    root = Path(a.root).expanduser() / "spot1m"
+    if a.market in ("perp", "both"):
+        rc = fetch_market(a, "perp")
+        if a.market == "perp":
+            return rc
+    return fetch_market(a, "spot")
+
+
+def fetch_market(a, market: str) -> int:
+    root = Path(a.root).expanduser() / ("spot1m" if market == "spot" else "perp1m")
+    base = a.base_url if market == "spot" else a.fut_url
     first = dt.date.fromisoformat(a.since)
     last = dt.date.fromisoformat(a.to)
     months = []
@@ -118,10 +165,14 @@ def cmd_fetch(a) -> int:
     if a.only:
         syms = [s.strip() for s in a.only.split(",") if s.strip()]
     jobs = [(s, "monthly", m) for s in syms for m in months]
-    print(f"FETCH  {len(syms)} pairs x {len(months)} months of Binance spot 1-minute klines -> {root}", flush=True)
+    print(f"FETCH  {len(syms)} pairs x {len(months)} months of Binance {market} 1-minute klines -> {root}", flush=True)
     status, failed, have_any = {}, [], {s: 0 for s in syms}
     with cf.ThreadPoolExecutor(max_workers=a.jobs) as pool:
-        fut = {pool.submit(fetch_one, s, k, m, root, a.timeout, a.tries, a.base_url): (s, m) for s, k, m in jobs}
+        fut = {pool.submit(fetch_one, s, k, m, root, a.timeout, a.tries, base): (s, m) for s, k, m in jobs}
+        if market == "perp":
+            froot = Path(a.root).expanduser() / "perpfund"
+            for s_, _, m_ in jobs:
+                fut[pool.submit(fetch_fund, s_, m_, froot, a.timeout, a.tries, a.fut_url)] = (s_ + " funding", m_)
         for n, f in enumerate(cf.as_completed(fut), 1):
             s, m = fut[f]
             try:
@@ -130,12 +181,12 @@ def cmd_fetch(a) -> int:
                 st = "failed"
                 failed.append(f"{s} {m}: {e}")
             status[st] = status.get(st, 0) + 1
-            if st in ("ok", "have"):
+            if st in ("ok", "have") and s in have_any:
                 have_any[s] += 1
-            if n % 100 == 0 or n == len(jobs):
-                print(f"  {n}/{len(jobs)}: {dict(sorted(status.items()))}", flush=True)
+            if n % 100 == 0 or n == len(fut):
+                print(f"  {n}/{len(fut)}: {dict(sorted(status.items()))}", flush=True)
     for s in syms:
-        print(f"  {s:<10} {have_any[s]:>3} months" + ("   (not on Binance spot: ask what is meant)" if not have_any[s] else ""))
+        print(f"  {s:<10} {have_any[s]:>3} months" + (f"   (not on Binance {market})" if not have_any[s] else ""))
     if failed:
         print("FAILED: " + "; ".join(failed[:10]), file=sys.stderr)
     return 1 if failed else 0
@@ -294,7 +345,8 @@ def simulate(o, h, l, c, mean, tick, entry: int, depth: int, w: np.ndarray, side
     return {"q": Q, "cash": CA, "filled": F, "reversals": rev, "bounds": bounds}
 
 
-def equity(sim: dict, c: np.ndarray, lev: float, fee_bp: float, rate: float, maint: float) -> tuple[np.ndarray, int]:
+def equity(sim: dict, c: np.ndarray, lev: float, fee_bp: float, rate: float, maint: float,
+           fund: np.ndarray | None = None) -> tuple[np.ndarray, int]:
     """Capital 1. Each new ladder (a cycle: from flat to the next time the book is flat) is sized at lev x the equity
     at its start, so gains are not hidden margin and losses shrink the next ladder; equity each minute after maker
     fees and margin interest (on the whole short, on a long's notional beyond the equity). Liquidated -- closed with
@@ -305,6 +357,8 @@ def equity(sim: dict, c: np.ndarray, lev: float, fee_bp: float, rate: float, mai
     expo = np.abs(q) * c
     unit_pnl = cash + q * c
     borrow = np.where(q < 0, lev * expo, np.maximum(lev * expo - 1.0, 0.0)) * rate / 100 / YEAR_MIN
+    if fund is not None:                                   # a perp: a long pays the funding rate, a short receives it
+        borrow = borrow + lev * q * c * fund
     eq = np.ones(n)
     B = sim["bounds"]
     E = 1.0
@@ -382,28 +436,52 @@ def cmd_run(a) -> int:
           f"days; ladder steps of {a.step_bp:g} bp (or the tick if coarser), first level {a.entries} steps out, {a.depths} levels; each new ladder sized to the equity at its start; ratchet or flat; both sides or only James's "
           f"direction; fills optimistic (touch) or pessimistic (one tick through). Liquidation at equity < "
           f"{a.maint:g} x notional. ({time.strftime('%H:%M:%S')})", flush=True)
-    base_rows, port, depeg_rows, by_year, cost_rows = [], {}, [], [], []
+    base_rows, port, depeg_rows, by_year, cost_rows, thin = [], {}, [], [], [], set()
     only = {s.strip() for s in a.only.split(",") if s.strip()}
-    for sym, b, qte, james in PAIRS:
+    start = pd.Timestamp(a.start) if a.start else None
+    markets = ["spot", "perp"] if a.market == "both" else [a.market]
+    jobs = [(m, p) for m in markets for p in PAIRS]
+    for market, (sym, b, qte, james) in jobs:
         if only and sym not in only:
             continue
-        df = load_pair(root, sym, cache)
+        root = Path(a.root).expanduser() / ("spot1m" if market == "spot" else "perp1m")
+        df = load_pair(root, sym, cache if market == "spot" else cache / "perp")
         if df is None or len(df) < 30 * 1440:
-            print(f"\n== {sym}: no data (not fetched, or not on Binance spot)")
+            print(f"\n== {sym} {market}: no data (not fetched, or not on Binance {market})")
             continue
         df = df[df.index <= pd.Timestamp(a.to) + pd.Timedelta(days=1)]
+        if start is not None and df.index[-1] < start + pd.Timedelta(days=30):
+            print(f"\n== {sym} {market}: under 30 days of data after {a.start}")
+            continue
         idx = df.index
         o, h, l, c = (df[k].to_numpy() for k in ("o", "h", "l", "c"))
         tick = tick_size(c)
         step = max(a.step_bp * 1e-4, tick)
         mean = rolling_mean(df["c"], a.mean_days)
+        live = np.ones(len(c), dtype=bool) if start is None else np.asarray(idx >= start)
+        mean = np.where(live, mean, np.nan)
+        fund = None
+        fee_list, rate_list = (fees, rates) if market == "spot" else ([float(x) for x in a.perp_fees.split(",")], [0.0])
+        if market == "perp":
+            ft, fr = load_funding(Path(a.root).expanduser() / "perpfund", sym)
+            fund = np.zeros(len(c))
+            if len(ft):
+                tm = idx.as_unit("ms").asi8
+                k = np.searchsorted(tm, ft, side="right") - 1
+                ok_ = (k >= 0) & (k < len(c))
+                np.add.at(fund, k[ok_], fr[ok_])
+            print(f"   funding prints: {len(ft)}; median {1e4 * np.median(fr) if len(fr) else np.nan:.2f} bp")
+        main_fee, main_rate = fee_list[0], rate_list[min(1, len(rate_list) - 1)]
+        sel = live
         dev_t = (c - mean) / step
         devs = pd.Series(dev_t, index=idx).dropna()
         dev_bp = pd.Series((c / mean - 1) * 1e4, index=idx).dropna()
         hl = ou_half_life_hours(devs)
         lo_i, hi_i = dev_bp.idxmin(), dev_bp.idxmax()
-        dvol = df["qv"].groupby(idx.floor("D")).sum().median()
-        print(f"\n== {sym} ({b} against {qte}; James: {james}). {idx[0]:%Y-%m-%d} .. {idx[-1]:%Y-%m-%d}, "
+        dvol = df["qv"][sel].groupby(idx[sel].floor("D")).sum().median()
+        if 5e6 > 0.2 * dvol:
+            thin.add((sym, market))
+        print(f"\n== {sym} {market.upper()} ({b} against {qte}; James: {james}). trading {idx[sel][0]:%Y-%m-%d} .. {idx[-1]:%Y-%m-%d}, "
               f"{len(df):,} minutes, tick {tick:g}, ladder step {step:g}, median price {np.median(c):.5f}, median daily "
               f"quote volume ${dvol / 1e6:,.1f}M: a full ladder at $1M x 5 is {100 * 5e6 / max(dvol, 1):,.0f}% of a "
               f"day's volume" + ("   << TOO THIN: the fills below are not real" if 5e6 > 0.2 * dvol else ""))
@@ -412,68 +490,72 @@ def cmd_run(a) -> int:
               f"+-4 {100 * (devs.abs() >= 4).mean():.1f}%, +-8 {100 * (devs.abs() >= 8).mean():.2f}%; Ornstein-Uhlenbeck "
               f"half-life {hl:.1f} h; worst below {dev_bp.min():,.0f} bp ({lo_i:%Y-%m-%d %H:%M}), above "
               f"{dev_bp.max():,.0f} bp ({hi_i:%Y-%m-%d %H:%M})")
-        depeg_rows.append({"pair": sym, "worst below bp": dev_bp.min(), "when": f"{lo_i:%Y-%m-%d}",
+        depeg_rows.append({"pair": sym, "market": market, "worst below bp": dev_bp.min(), "when": f"{lo_i:%Y-%m-%d}",
                            "worst above bp": dev_bp.max(), "when ": f"{hi_i:%Y-%m-%d}"})
-        sides_set = ["both"] + ([james] if james in ("LONG", "SHORT") else [])
+        sides_set = ([james] if james in ("LONG", "SHORT") else []) + ["both"]
+        base_sides = (james if james in ("LONG", "SHORT") else "both") if a.base_sides == "james" else "both"
         rows = []
         for e, D, sizing, sides, pess in itertools.product(entries, depths, ("ratchet", "flat"), sides_set,
                                                            (False, True)):
             w = ladder_weights(D, sizing)
             sim = simulate(o, h, l, c, mean, tick, e, D, w, sides, pess, step)
-            yrs = (idx[-1] - idx[0]).days / 365
+            yrs = (idx[-1] - idx[sel][0]).days / 365
             row = {"entry": e, "depth": D, "sizing": sizing, "sides": sides, "fills": "pess" if pess else "opt",
                    "reversals/yr": sim["reversals"] / yrs, "max filled %": 100 * np.max(np.abs(sim["q"]) * c)}
             for L in levs:
-                eq, liq = equity(sim, c, L, fees[0], rates[min(1, len(rates) - 1)], a.maint)
-                st = stats_eq(daily(eq, idx))
+                eq, liq = equity(sim, c, L, main_fee, main_rate, a.maint, fund)
+                st = stats_eq(daily(eq[sel], idx[sel]))
                 row[f"{L:g}x %/yr"] = st.get("%/yr", np.nan)
-                row[f"{L:g}x maxDD%"] = minute_dd(eq)
+                row[f"{L:g}x maxDD%"] = minute_dd(eq[sel])
                 row[f"{L:g}x liquidated"] = f"{idx[liq]:%Y-%m-%d}" if liq >= 0 else ""
-                key = (sym, e, D, sizing, sides, pess, L)
-                if e == a.base_entry and D == a.base_depth and sizing == "ratchet" and sides == "both" and pess:
-                    port[(sym, L)] = daily(eq, idx)
-                    yr = daily(eq, idx)
+                if e == a.base_entry and D == a.base_depth and sizing == "ratchet" and sides == base_sides and pess:
+                    yr = daily(eq[sel], idx[sel])
+                    port[(sym, market, L)] = yr
                     g = yr.groupby(yr.index.year).agg(["first", "last"])
-                    by_year.append({"pair": sym, "lev": f"{L:g}x", **{str(k): 100 * (v["last"] / v["first"] - 1)
-                                                                      for k, v in g.iterrows()},
-                                    "liquidated": row[f"{L:g}x liquidated"]})
-                    for fee, rate in itertools.product(fees, rates):
-                        eq2, liq2 = equity(sim, c, L, fee, rate, a.maint)
-                        st2 = stats_eq(daily(eq2, idx))
-                        cost_rows.append({"pair": sym, "lev": f"{L:g}x", "maker fee bp": fee, "interest %/yr": rate,
-                                          "%/yr": st2.get("%/yr"), "maxDD%": minute_dd(eq2),
+                    by_year.append({"pair": sym, "market": market, "sides": sides, "lev": f"{L:g}x",
+                                    **{str(k): 100 * (v["last"] / v["first"] - 1) for k, v in g.iterrows()},
+                                    "maxDD%": minute_dd(eq[sel]), "liquidated": row[f"{L:g}x liquidated"]})
+                    for fee, rate in itertools.product(fee_list, rate_list):
+                        eq2, liq2 = equity(sim, c, L, fee, rate, a.maint, fund)
+                        st2 = stats_eq(daily(eq2[sel], idx[sel]))
+                        cost_rows.append({"pair": sym, "market": market, "lev": f"{L:g}x", "maker fee bp": fee,
+                                          "interest %/yr": rate, "%/yr": st2.get("%/yr"), "maxDD%": minute_dd(eq2[sel]),
                                           "liquidated": f"{idx[liq2]:%Y-%m-%d}" if liq2 >= 0 else ""})
-                del key
             rows.append(row)
         R = pd.DataFrame(rows)
-        print(f"   books (maker fee {fees[0]:g} bp, interest {rates[min(1, len(rates) - 1)]:g}%/yr on what is borrowed):")
+        print(f"   books (maker fee {main_fee:g} bp" + (f", interest {main_rate:g}%/yr on what is borrowed" if market == "spot"
+              else ", funding paid or received at each print") + "):")
         print(R.to_string(index=False))
-        base_rows.append({"pair": sym, **{k: v for k, v in R.iloc[0].items()}})
+        base_rows.append({"pair": sym, "market": market, **{k: v for k, v in R.iloc[0].items()}})
         print(f"   ({time.time() - t0:,.0f} s)", flush=True)
 
     print("\nDEPEGS  the worst minutes against each pair's own mean")
     print(pd.DataFrame(depeg_rows).to_string(index=False))
-    print(f"\nBY YEAR  James's book as written: {a.base_entry} steps out, {a.base_depth} levels, ratchet, both sides, "
-          f"pessimistic fills, fee {fees[0]:g} bp, interest {rates[min(1, len(rates) - 1)]:g}%: return each calendar "
-          f"year, % (a partial first or last year is not annualised)")
+    print(f"\nBY YEAR  James's book: {a.base_entry} steps out, {a.base_depth} levels, ratchet, "
+          f"{'his initial direction only, never reversed' if a.base_sides == 'james' else 'both sides'}, pessimistic "
+          f"fills; spot: fee {fees[0]:g} bp, interest {rates[min(1, len(rates) - 1)]:g}%; perps: fee "
+          f"{a.perp_fees.split(',')[0]} bp and funding. Return each calendar year, % (partial years not annualised); "
+          f"maxDD minute by minute")
     if by_year:
         print(pd.DataFrame(by_year).to_string(index=False))
     print("\nCOSTS  the same book under each maker fee and interest rate")
     if cost_rows:
         print(pd.DataFrame(cost_rows).to_string(index=False))
-    for L in levs:
-        cols = {s: v.pct_change() for (s, LL), v in port.items() if LL == L}
+    if thin:
+        print(f"\n   left out of the portfolios as too thin for $1M at 5x: {', '.join(f'{s} {m}' for s, m in sorted(thin))}")
+    for L, mk in itertools.product(levs, markets):
+        cols = {s: v.pct_change() for (s, m, LL), v in port.items() if LL == L and m == mk and (s, m) not in thin}
         if not cols:
             continue
         Pf = pd.DataFrame(cols).sort_index()
         pr = Pf.mean(axis=1, skipna=True).fillna(0.0)
         eq = (1 + pr).cumprod()
         st = stats_eq(eq)
-        print(f"\nPORTFOLIO {L:g}x  equal capital in every pair trading that day (James's book as written; drawdown "
+        print(f"\nPORTFOLIO {mk.upper()} {L:g}x  equal capital in every liquid pair trading that day (James's book; drawdown "
               f"from daily closes, the pairs' own tables have it minute by minute): "
               f"{st.get('%/yr', np.nan):.1f}%/yr, max drawdown {st.get('maxDD%', np.nan):.1f}%, worst day "
               f"{st.get('worst day%', np.nan):.1f}%, Sharpe {st.get('sharpe', np.nan):.2f}; pairs over time: "
-              f"{int(Pf.notna().sum(axis=1).median())} on a median day")
+              f"{int(Pf.notna().sum(axis=1).median())} on a median day ({', '.join(sorted(cols))})")
     print(f"\ndone in {time.time() - t0:,.0f} s")
     return 0
 
@@ -549,6 +631,23 @@ def cmd_selftest(a) -> int:
                     1e-4)
     oks.append((f"1 bp steps on a 0.00001 tick: 3.5 bp does not reach the first level ({sim5['q'].min():.2f}), 4.1 bp "
                 f"does ({sim6['q'].min():.2f})", sim5["q"].min() == 0 and sim6["q"].min() < -0.4))
+    # perps: a short of the full capital receiving +1 bp funding three times a day for a year at 1x: about +11%
+    n7 = YEAR_MIN
+    f7 = np.zeros(n7)
+    f7[::480] = 1e-4
+    sim7 = {"q": np.full(n7, -1.0), "cash": np.full(n7, 1.0), "filled": np.ones(n7), "reversals": 0,
+            "bounds": [(0, 0.0, 0.0)]}
+    e7, _ = equity(sim7, np.ones(n7), 1, 0, 0, 0.0, f7)
+    oks.append((f"perp funding: a full short receiving 1 bp every 8 hours gains {e7[-1] - 1:.4f} in a year (0.1095)",
+                abs(e7[-1] - 1 - 1095 * 1e-4) < 1e-9))
+    # James's one-sided rule: a SHORT book is bought back at the other extreme, stays flat, and starts again
+    hh, ll = base.copy(), base.copy()
+    hh[10], ll[30], hh[45] = 1.0005, 0.9995, 1.0005
+    simj = simulate(base, hh, ll, base, np.full(n, 1.0), 1e-4, 4, 2, ladder_weights(2, "flat"), "SHORT", False)
+    oks.append((f"one direction only: short, flat at the other extreme (never long), short again "
+                f"(positions {simj['q'][20]:.2f} / {simj['q'][35]:.2f} / {simj['q'][50]:.2f}; {len(simj['bounds'])} ladders)",
+                simj["q"][20] < 0 and simj["q"][35] == 0 and simj["q"][50] < 0 and simj["q"].max() <= 0
+                and len(simj["bounds"]) == 2))
     for s_, ok in oks:
         print(f"  {'PASS' if ok else 'FAIL'}  {s_}")
     print("ALL PASS" if all(ok for _, ok in oks) else "SOME FAILED")
@@ -567,6 +666,7 @@ def main() -> int:
         p.add_argument("--extra", default="", help="fetch: more spot symbols, comma separated")
         p.add_argument("--only", default="", help="fetch/run: just these symbols, comma separated")
         p.add_argument("--base-url", default=BASE, help=argparse.SUPPRESS)
+        p.add_argument("--fut-url", default=FUT, help=argparse.SUPPRESS)
         p.add_argument("--jobs", type=int, default=8)
         p.add_argument("--tries", type=int, default=5)
         p.add_argument("--timeout", type=float, default=60.0)
@@ -581,6 +681,11 @@ def main() -> int:
         p.add_argument("--fees", default="0,1", help="maker fee, bp a fill (the first is the main tables')")
         p.add_argument("--rates", default="0,5,10", help="margin interest, %%/yr (the second is the main tables')")
         p.add_argument("--maint", type=float, default=0.05, help="liquidation once equity < this x notional")
+        p.add_argument("--market", default="spot", choices=("spot", "perp", "both"))
+        p.add_argument("--start", default="", help="run: trading starts this day (the mean uses the days before)")
+        p.add_argument("--base-sides", default="james", choices=("james", "both"),
+                       help="the book in BY YEAR / COSTS / PORTFOLIO: James's direction only, or both sides")
+        p.add_argument("--perp-fees", default="2,0", help="perps: maker fee, bp a fill (the first is the main tables')")
     a = ap.parse_args()
     return {"fetch": cmd_fetch, "run": cmd_run, "selftest": cmd_selftest}[a.cmd](a)
 
