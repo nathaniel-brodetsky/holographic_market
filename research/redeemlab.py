@@ -30,7 +30,9 @@ full loop in dollars (it holds whichever of the two coins is the one off its peg
 So a pair needs both issuers (DAI counts through its Peg Stability Module). Fills: a share --take of the minute's
 whole volume, at the close (never the minute's low or high). The money is locked from the trade until the issuer pays: a withdrawal
 delay, then the settlement days (business days for banking-hours issuers: a Saturday request starts on Monday).
-Results with unlimited money, and with one shared pool of $1M / $10M / $50M across every coin.
+Results with unlimited money, and with one shared pool of $1M / $10M / $50M across every coin, either first come
+first served or keeping --reserve of it for stress edges; profit by year, the share earned while US banks were shut
+(weekends, or outside 13:00-21:00 UTC), and how much of the pool was in use.
 The issuer is assumed to pay. That is the whole risk: what the reserve reports and attestations are for.
 
   python research/redeemlab.py run
@@ -127,23 +129,49 @@ def episodes(mask: np.ndarray, t_ms: np.ndarray, gap_min: int = 60) -> list[tupl
     return [(int(ix[s]), int(ix[e])) for s, e in zip(starts, ends)]
 
 
-def pool(events: list, capital: float) -> dict:
-    """One shared pool. events: (t_ms, edge, wanted $, release_ms) sorted by time. Each takes what is free, locks
-    it until the issuer pays, and gets it back with the edge."""
+def pool(events: list, capital: float, reserve: float = 0.0, stress: float = np.inf, t_end: int | None = None) -> dict:
+    """One shared pool. events: (t_ms, edge, wanted $, release_ms, coin, year, banks closed) sorted by time. Each takes
+    what is free, locks it until the issuer pays, and gets it back with the edge. Calm trades (edge below `stress`)
+    may not dip into the last `reserve` share of the pool: that part waits for stress. Also returns the profit by
+    year and by coin, the part earned while US banks were closed, and the time-weighted share of the pool in use."""
     free, locked, prof, used, n = capital, [], 0.0, 0.0, 0
-    for t, e, want, rel in events:
+    by_year, by_coin, closed = {}, {}, 0.0
+    lp, util, cur, t_first = 0.0, 0.0, None, None
+    for ev in events:
+        t, e, want, rel, coin, yr, shut = ev
+        if cur is None:
+            cur = t_first = t
         while locked and locked[0][0] <= t:
-            _, back = heapq.heappop(locked)
+            r_t, back, principal = heapq.heappop(locked)
+            util += lp * (r_t - cur)
+            cur = r_t
+            lp -= principal
             free += back
-        x = min(want, free)
+        util += lp * (t - cur)
+        cur = t
+        room = free if e >= stress else max(free - reserve * capital, 0.0)
+        x = min(want, room)
         if x <= 0:
             continue
         free -= x
-        heapq.heappush(locked, (rel, x * (1 + e)))
-        prof += x * e
+        lp += x
+        heapq.heappush(locked, (rel, x * (1 + e), x))
+        g = x * e
+        prof += g
         used += x
         n += 1
-    return {"profit": prof, "traded": used, "trades": n}
+        by_year[yr] = by_year.get(yr, 0.0) + g
+        by_coin[coin] = by_coin.get(coin, 0.0) + g
+        if shut:
+            closed += g
+    while locked:
+        r_t, back, principal = heapq.heappop(locked)
+        util += lp * (r_t - cur)
+        cur = r_t
+        lp -= principal
+    span = max((t_end or cur or 0) - (t_first or 0), 1)
+    return {"profit": prof, "traded": used, "trades": n, "by year": by_year, "by coin": by_coin,
+            "banks closed": closed, "in use": util / (capital * span) if t_first is not None else 0.0}
 
 
 # ── run ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -229,9 +257,13 @@ def cmd_run(a) -> int:
                 sel = np.flatnonzero(np.nan_to_num(e, nan=-9) >= min_bp / 1e4)
                 if not len(sel):
                     continue
-                T = terms[base if side == "below par" else quote]
+                cn = base if side == "below par" else quote
+                T = terms[cn]
                 rel = release_ms(t_ms[sel], T["days"] + extra_days, T["biz"], a.delay_h)
-                ev.setdefault(plab, []).extend(zip(t_ms[sel], e[sel], a.take * qv[sel], rel))
+                ts = t[sel]
+                shut = (ts.dayofweek >= 5) | (ts.hour < 13) | (ts.hour >= 21)
+                ev.setdefault(plab, []).extend(zip(t_ms[sel], e[sel], a.take * qv[sel], rel, [cn] * len(sel),
+                                                   ts.year, shut))
         return ev
     fd = {k: dict(v) for k, v in TERMS.items()}
     fd["FDUSD"]["redeem"] = a.fdusd_net_bp
@@ -242,18 +274,34 @@ def cmd_run(a) -> int:
             (f"stress only, FDUSD {a.fdusd_net_bp:g} bp, +2 days", fd, 2, 0.0, a.stress)]
     print("\n3. ONE SHARED POOL: money waits locked until each issuer pays; the next opportunity takes what is free. "
           "Calm-time edges hang on exact fees nobody publishes in full; stress edges do not")
-    prow = []
+    prow, yrow = [], []
     for name, terms, xd, xb, mb in scen:
         ev = collect(terms, xd, xb, mb)
         for plab, p0, p1 in PERIODS:
             yrs = ((pd.Timestamp(p1 or a.to) - pd.Timestamp(p0)).days + 1) / 365
+            t_end = (pd.Timestamp(p1 or a.to) + pd.Timedelta(days=1)).value // 10**6
             evs = sorted(ev.get(plab, []))
             for K in (1e6, 1e7, 5e7):
-                r = pool(evs, K)
-                prow.append({"terms": name, "period": plab, "pool $M": K / 1e6, "profit $k/yr": r["profit"] / yrs / 1e3,
-                             "% a year on the pool": 100 * r["profit"] / yrs / K,
-                             "traded $M/yr": r["traded"] / yrs / 1e6, "trades/yr": r["trades"] / yrs})
+                for res in (0.0, a.reserve):
+                    if res and mb >= a.stress:
+                        continue
+                    r = pool(evs, K, res, a.stress / 1e4, t_end)
+                    top = max(r["by coin"], key=r["by coin"].get) if r["by coin"] else ""
+                    prow.append({"terms": name, "period": plab, "pool $M": K / 1e6,
+                                 "kept for stress": f"{100 * res:.0f}%", "profit $k/yr": r["profit"] / yrs / 1e3,
+                                 "% a year": 100 * r["profit"] / yrs / K, "in use, % of the start": 100 * r["in use"],
+                                 "earned with US banks shut %": 100 * r["banks closed"] / r["profit"] if r["profit"] > 0 else np.nan,
+                                 "top coin": f"{top} {100 * r['by coin'].get(top, 0) / r['profit']:.0f}%" if r["profit"] > 0 else "",
+                                 "trades/yr": r["trades"] / yrs})
+                    if K == 1e7 and (res or mb >= a.stress) and name in (scen[0][0], scen[3][0]):
+                        for y_, g in sorted(r["by year"].items()):
+                            yrow.append({"terms": name, "kept for stress": f"{100 * res:.0f}%", "year": int(y_),
+                                         "profit $k": g / 1e3, "% of the $10M pool": 100 * g / K})
     print(pd.DataFrame(prow).to_string(index=False))
+    print(f"\n4. YEAR BY YEAR, $10M pool: lumpy, as crises are ('kept for stress' = calm trades never use the last "
+          f"{100 * a.reserve:.0f}% of the pool)")
+    if yrow:
+        print(pd.DataFrame(yrow).to_string(index=False))
     print(f"\n   (the pool sits idle between episodes: what it earns there, in a money-market fund or a reward account, "
           f"comes on top.) done in {time.time() - t0:,.0f} s")
     return 0
@@ -289,10 +337,18 @@ def cmd_selftest(a) -> int:
     r24 = release_ms(sat, 1, False, 2.0)
     oks.append((f"24/7 issuer, 1 day: paid {pd.Timestamp(int(r24[0]), unit='ms')} (Sunday 16:00)",
                 pd.Timestamp(int(r24[0]), unit="ms") == pd.Timestamp("2023-03-12 16:00")))
-    ev = [(0, 0.10, 80.0, 100), (1, 0.10, 80.0, 100), (200, 0.05, 200.0, 300)]
-    r = pool(ev, 100.0)
+    ev = [(0, 0.10, 80.0, 100, "A", 2023, False), (1, 0.10, 80.0, 100, "A", 2023, True),
+          (200, 0.05, 200.0, 300, "B", 2024, False)]
+    r = pool(ev, 100.0, 0.0, np.inf, 300)
     oks.append((f"pool of 100: takes 80 then 20 at once; after they pay (110 back) takes 110 at 5%: profit "
-                f"{r['profit']:.2f} (8 + 2 + 5.5)", abs(r["profit"] - 15.5) < 1e-9 and r["trades"] == 3))
+                f"{r['profit']:.2f} (8 + 2 + 5.5); by year {r['by year']}; with banks shut {r['banks closed']:.1f}; "
+                f"in use {100 * r['in use']:.1f}% (80 for 1, 100 for 99, 110 for 100, of 100 x 300)",
+                abs(r["profit"] - 15.5) < 1e-9 and r["trades"] == 3 and abs(r["by year"][2023] - 10) < 1e-9
+                and abs(r["banks closed"] - 2) < 1e-9 and abs(r["in use"] - (80 * 1 + 100 * 99 + 110 * 100) / (100 * 300)) < 1e-9))
+    ev2 = [(0, 0.001, 100.0, 50, "A", 2023, False), (10, 0.05, 100.0, 60, "B", 2023, False)]
+    r2 = pool(ev2, 100.0, 0.5, 0.005, 60)
+    oks.append((f"keeping half for stress: the 10 bp trade takes only 50, the 5% one then gets the other 50: profit "
+                f"{r2['profit']:.3f} (0.05 + 2.5)", abs(r2["profit"] - 2.55) < 1e-9))
     m = np.zeros(300, dtype=bool)
     m[[10, 11, 12, 50, 200]] = True
     tm = np.arange(300) * 60_000
@@ -318,6 +374,7 @@ def main() -> int:
         p.add_argument("--take", type=float, default=0.10, help="share of each minute's volume we can take")
         p.add_argument("--delay-h", type=float, default=2.0, help="hours to withdraw from the exchange")
         p.add_argument("--stress", type=float, default=50.0, help="edges this large (bp) count as stress")
+        p.add_argument("--reserve", type=float, default=0.5, help="share of the pool calm trades may not use")
         p.add_argument("--fdusd-net-bp", type=float, default=20.0,
                        help="FDUSD redemption fee for a net redeemer (First Digital: free only while you mint more)")
     a = ap.parse_args()
