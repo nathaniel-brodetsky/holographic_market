@@ -46,23 +46,30 @@ JAMES = {p[0]: p[3] for p in sl.PAIRS}
 STABLES = ["USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "RLUSD", "USD1", "U", "USDE", "USDS", "BFUSD", "PYUSD",
            "XUSD", "BUSD", "USDD", "FRAX", "USD0", "GHO", "LUSD", "USDF", "USDG", "USDQ", "AUSD"]
 
-# name, sides (james | both | LONG | SHORT), ladder (james | flat | wide | fine), stop bp, BTC pause, anchor, in portfolio
+# name, sides (james | flip | both | LONG | SHORT), ladder (james | flat | wide | fine), stop bp, stop on (close |
+# print), BTC pause, anchor, in portfolio. Stops go on the minute's close: Binance's 1-minute highs and lows carry
+# one-minute spikes (USDC/USDT 3 Jan 2024: -24% at the low, -47 bp at the worst close) that a stop on any print would
+# sell into; "print" keeps one such book to show it
 CONFIGS = [
-    ("James",              "james", "james", None, False, "7d",  True),
-    ("James stop 30",      "james", "james", 30,   False, "7d",  False),
-    ("James stop 50",      "james", "james", 50,   False, "7d",  True),
-    ("James stop 100",     "james", "james", 100,  False, "7d",  False),
-    ("James BTC pause",    "james", "james", None, True,  "7d",  True),
-    ("James stop 50 + BTC", "james", "james", 50,  True,  "7d",  True),
-    ("equal sizes",        "james", "flat",  None, False, "7d",  True),
-    ("wide 4-40 stop 60",  "james", "wide",  60,   False, "7d",  True),
-    ("fine 0.5 bp",        "james", "fine",  None, False, "7d",  False),
-    ("mean 1 day",         "james", "james", None, False, "1d",  False),
-    ("mean 30 days",       "james", "james", None, False, "30d", False),
-    ("peg 1.0000",         "james", "james", None, False, "peg", False),
-    ("both sides",         "both",  "james", None, False, "7d",  True),
-    ("both sides stop 50", "both",  "james", 50,   False, "7d",  True),
+    ("James",                  "james", "james", None, "close", False, "7d",  True),
+    ("James stop 30",          "james", "james", 30,   "close", False, "7d",  False),
+    ("James stop 50",          "james", "james", 50,   "close", False, "7d",  True),
+    ("James stop 100",         "james", "james", 100,  "close", False, "7d",  True),
+    ("James stop 50 any print", "james", "james", 50,  "print", False, "7d",  True),
+    ("James BTC pause",        "james", "james", None, "close", True,  "7d",  True),
+    ("James stop 50 + BTC",    "james", "james", 50,   "close", True,  "7d",  True),
+    ("FDUSD/USDT short",       "flip",  "james", None, "close", False, "7d",  True),
+    ("FDUSD/USDT short stop 50", "flip", "james", 50,  "close", False, "7d",  True),
+    ("equal sizes",            "james", "flat",  None, "close", False, "7d",  True),
+    ("wide 4-40 stop 60",      "james", "wide",  60,   "close", False, "7d",  True),
+    ("fine 0.5 bp",            "james", "fine",  None, "close", False, "7d",  False),
+    ("mean 1 day",             "james", "james", None, "close", False, "1d",  True),
+    ("mean 30 days",           "james", "james", None, "close", False, "30d", False),
+    ("peg 1.0000",             "james", "james", None, "close", False, "peg", False),
+    ("both sides",             "both",  "james", None, "close", False, "7d",  True),
+    ("both sides stop 50",     "both",  "james", 50,   "close", False, "7d",  True),
 ]
+FLIP = {"FDUSDUSDT": "SHORT"}       # never long FDUSD: the coin that broke on 2 Apr 2025
 
 
 # ── the book, with stops and pauses ─────────────────────────────────────────────────────────────────────────────
@@ -81,11 +88,13 @@ def ladder(kind: str, tick: float) -> tuple[np.ndarray, float, np.ndarray] | Non
 
 
 def sim2(o, h, l, c, mean, tick: float, offs_u: np.ndarray, unit: float, w: np.ndarray, sides: str, pess: bool = True,
-         stop: float | None = None, cool: int = 0, pause: np.ndarray | None = None, slip_bp: float = 5.0) -> dict:
+         stop: float | None = None, cool: int = 0, pause: np.ndarray | None = None, slip_bp: float = 5.0,
+         stop_on: str = "close") -> dict:
     """stablelab.simulate with any level spacing, a hard stop and an outside pause. Levels sit at mean +- offs_u x unit
-    (rounded to the tick). With stop=None and pause=None it is stablelab.simulate (selftest). Stop: once the price
-    touches mean +- stop against the position, it is closed halfway between the stop and the minute's extreme, less
-    slip_bp, and nothing trades for `cool` minutes. Pause: while pause[i], the position is closed at the minute's close
+    (rounded to the tick). With stop=None and pause=None it is stablelab.simulate (selftest). Stop, stop_on="close":
+    once a minute closes mean +- stop or further against the position, it is closed at that close less slip_bp;
+    stop_on="print": once the minute's high or low touches it, closed halfway between the stop and that extreme, less
+    slip_bp. Then nothing trades for `cool` minutes. Pause: while pause[i], the position is closed at the minute's close
     (less slip_bp) and no ladder starts. Taker exits pay slip_bp in the cash, not the maker fee."""
     n = len(c)
     offs_u = np.asarray(offs_u, dtype=float)
@@ -98,8 +107,9 @@ def sim2(o, h, l, c, mean, tick: float, offs_u: np.ndarray, unit: float, w: np.n
         nu = np.searchsorted(offs_u, du, side="right")
         nd = np.searchsorted(offs_u, dd, side="right")
         if stop is not None:
-            st_up = fin & (h - mean >= stop - 1e-12)
-            st_dn = fin & (mean - l >= stop - 1e-12)
+            hi, lo = (c, c) if stop_on == "close" else (h, l)
+            st_up = fin & (hi - mean >= stop - 1e-12)
+            st_dn = fin & (mean - lo >= stop - 1e-12)
         else:
             st_up = st_dn = np.zeros(n, dtype=bool)
     pstart = np.zeros(n, dtype=bool) if pause is None else (pause & ~np.r_[False, pause[:-1]])
@@ -153,8 +163,11 @@ def sim2(o, h, l, c, mean, tick: float, offs_u: np.ndarray, unit: float, w: np.n
                         ns += 1
                         changed = True
                 if q < 0 and st_up[i]:                      # the stop: buy the short back
-                    sp = round((mean[i] + stop) / tick) * tick
-                    cash += q * (sp + 0.5 * max(h[i] - sp, 0.0)) * (1 + sl_)
+                    if stop_on == "close":
+                        cash += q * c[i] * (1 + sl_)
+                    else:
+                        sp = round((mean[i] + stop) / tick) * tick
+                        cash += q * (sp + 0.5 * max(h[i] - sp, 0.0)) * (1 + sl_)
                     q, ns, changed = 0.0, 0, True
                     stops += 1
                     until = i + cool
@@ -178,8 +191,11 @@ def sim2(o, h, l, c, mean, tick: float, offs_u: np.ndarray, unit: float, w: np.n
                         nl += 1
                         changed = True
                 if q > 0 and st_dn[i]:                      # the stop: sell the long
-                    sp = round((mean[i] - stop) / tick) * tick
-                    cash += q * (sp - 0.5 * max(sp - l[i], 0.0)) * (1 - sl_)
+                    if stop_on == "close":
+                        cash += q * c[i] * (1 - sl_)
+                    else:
+                        sp = round((mean[i] - stop) / tick) * tick
+                        cash += q * (sp - 0.5 * max(sp - l[i], 0.0)) * (1 - sl_)
                     q, nl, changed = 0.0, 0, True
                     stops += 1
                     until = i + cool
@@ -365,7 +381,9 @@ def anchors(c: pd.Series, live: np.ndarray) -> dict:
     return {k: np.where(live, v, np.nan) for k, v in out.items()}
 
 
-def book_sides(cfg_sides: str, james: str) -> str:
+def book_sides(cfg_sides: str, james: str, sym: str = "") -> str:
+    if cfg_sides == "flip":
+        return FLIP.get(sym, book_sides("james", james))
     if cfg_sides == "james":
         return james if james in ("LONG", "SHORT") else "both"
     return cfg_sides
@@ -412,18 +430,18 @@ def cmd_run(a) -> int:
         print(f"\n== {sym} (James: {james}). trading {idx[sel][0]:%Y-%m-%d} .. {idx[-1]:%Y-%m-%d}; tick {tick:g}; median "
               f"daily volume ${dvol / 1e6:,.1f}M; BTC pauses {npz / yrs:.1f} a year", flush=True)
         rows, daily_by = [], {}
-        for name, cs, lk, stop_bp, use_btc, anc, in_port in CONFIGS:
+        for name, cs, lk, stop_bp, stop_on, use_btc, anc, in_port in CONFIGS:
             lad = ladder(lk, tick)
             if lad is None or (use_btc and pz is None):
                 continue
             offs_u, unit, w = lad
-            sides = book_sides(cs, james)
+            sides = book_sides(cs, james, sym)
             stop = None if stop_bp is None else stop_bp * 1e-4
             if stop is not None:
                 keep = offs_u * unit < stop - 2 * tick
                 offs_u, w = offs_u[keep], w[keep] / w[keep].sum()
             sim = sim2(o, h, l, c, means[anc], tick, offs_u, unit, w, sides, True, stop, cool,
-                       pz if use_btc else None, a.slip_bp)
+                       pz if use_btc else None, a.slip_bp, stop_on)
             row = {"book": name, "sides": sides, "reversals/yr": sim["reversals"] / yrs, "stops/yr": sim["stops"] / yrs,
                    "pauses/yr": sim["pauses"] / yrs}
             for L in levs:
@@ -641,14 +659,26 @@ def cmd_selftest(a) -> int:
     ll[21:40] = 0.9930
     ll[60] = 0.9994                                    # after the rest: fills again
     st = sim2(oo, hh, ll, cc, np.full(m, 1.0), 1e-4, np.array([4.0, 5.0]), 1e-4, np.array([0.5, 0.5]), "LONG", False,
-              stop=0.0050, cool=30, slip_bp=5.0)
+              stop=0.0050, cool=30, slip_bp=5.0, stop_on="print")
     q0 = 0.5 / 0.9996 + 0.5 / 0.9995
     exp_cash = -1.0 + q0 * (0.9950 - 0.5 * 0.0010) * (1 - 5e-4)
-    oks.append((f"a 50 bp stop: long until minute 20 ({st['q'][15]:.3f}), flat after ({st['q'][25]:.3f}), sold halfway "
+    oks.append((f"a 50 bp stop on any print: long until minute 20 ({st['q'][15]:.3f}), flat after ({st['q'][25]:.3f}), sold halfway "
                 f"between the stop and the low less 5 bp (cash {st['cash'][25]:.6f}, expected {exp_cash:.6f}); resting "
                 f"30 minutes, then buying again ({st['q'][65]:.3f})",
                 abs(st["q"][15] - q0) < 1e-12 and st["q"][25] == 0 and abs(st["cash"][25] - exp_cash) < 1e-12
                 and st["q"][45] == 0 and st["q"][65] > 0 and st["stops"] == 1))
+    # a stop on the close: a one-minute spike to -60 bp that closes at 1.0000 does nothing; a close at -70 bp sells there
+    cw, hw, lw, ow = (np.full(m, 1.0) for _ in range(4))
+    lw[10] = 0.9994
+    lw[15] = 0.9940                                    # the spike: low -60 bp, close 1.0000
+    cw[30:40], ow[30:40], hw[30:40], lw[30:40] = 0.9930, 0.9930, 0.9930, 0.9930
+    sc = sim2(ow, hw, lw, cw, np.full(m, 1.0), 1e-4, np.array([4.0, 5.0]), 1e-4, np.array([0.5, 0.5]), "LONG", False,
+              stop=0.0050, cool=30, slip_bp=5.0, stop_on="close")
+    exp_c = -1.0 + q0 * 0.9930 * (1 - 5e-4)
+    oks.append((f"a 50 bp stop on the close: the -60 bp spike that closes at 1.0000 leaves the long on ({sc['q'][20]:.3f}); "
+                f"the close at -70 bp sells there less 5 bp (cash {sc['cash'][35]:.6f}, expected {exp_c:.6f})",
+                abs(sc["q"][20] - q0) < 1e-12 and sc["q"][35] == 0 and abs(sc["cash"][35] - exp_c) < 1e-12
+                and sc["stops"] == 1))
     # a pause: flat at the close less 5 bp; nothing while paused
     pz = np.zeros(m, dtype=bool)
     pz[15:50] = True
